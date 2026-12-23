@@ -16,7 +16,7 @@ It covers the two moments when you wait:
 
 On the new Mac, once:
 
-1. Copy the `spokd` program to it (AirDrop, or `spokd send <name>` from the hub when Remote Login is on).
+1. Copy the `spokd` program to it, for example with AirDrop.
 2. Run `./spokd install`. It asks for the join code, which `spokd code` shows on the hub, and for the Mac's password.
 
 That is all. The Mac finds the hub by itself, receives the programs it needs, and starts working. It does so again after every restart.
@@ -50,22 +50,22 @@ failed
 - **A spoke disappears:** its jobs go back on the list and the other Macs take them. When it returns, it takes work again.
 - **No spoke is there:** the hub does everything, as before.
 
-## 2. What comes from cote, and what changes
+## 2. The pattern
 
-[cote](https://github.com/dashersw/cote) (MIT licence, copyright Armagan Amcalar) is a Node.js library that lets programs on a network
-find each other and share requests without configuration. Spokd is a V program built on its principles, not a line-by-line translation.
+An event emitter between machines, the idea of [cote](https://github.com/dashersw/cote). Nothing else is taken from it: no port of its
+code, none of its options.
 
-| cote | Spokd |
-|---|---|
-| Programs announce themselves with a network broadcast | The same: the hub announces itself, the spokes hear it and connect |
-| Requester / Responder | The hub asks, a spoke answers |
-| PendingBalancedRequester: the request goes to the program with the fewest unanswered requests | The same, for pages |
-| Work is always pushed to a program | **Changed for long work: a spoke asks for the next job when it has room** |
-| A shared key separates groups of programs | **Stronger: hub and spoke prove to each other that they know the key, and every message is signed** |
-| Publisher / Subscriber, browser sockets, monitoring site, Redis | Not needed |
+| Event | Sent by | Meaning |
+|---|---|---|
+| `hub` | hub, to the whole network | "I am here": the spokes connect |
+| `ready` | spoke | "I have room": one per free place |
+| `job` | hub | the work to do |
+| `done` / `failed` | spoke | the results, or the exact error |
+| `alive` | spoke | still here; without it for 20 s, its jobs go back on the list |
+| `stop` | hub | stop the work |
 
-Why spokes ask for work: our jobs last from 2 seconds to an hour. If the hub shared them out in advance, one Mac would finish early and
-sit idle. When each Mac takes the next job itself, a faster Mac does more and none waits while work is left.
+A spoke asks for work (`ready`) instead of receiving a share in advance. Our jobs last from 2 seconds to an hour, so this is what keeps
+every Mac busy: a faster Mac simply asks more often.
 
 ## 3. How it works
 
