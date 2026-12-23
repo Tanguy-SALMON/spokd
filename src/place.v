@@ -394,7 +394,9 @@ fn (mut s PlaceSess) prepare(r &PlaceRun) {
 	mut run := unsafe { r }
 	for {
 		missing := s.claim_and_ask(r.body.needs) or {
-			s.p.fail(s.id, err.msg())
+			if !s.is_over() {
+				s.p.fail(s.id, err.msg())
+			}
 			s.link.close()
 			return
 		}
@@ -496,7 +498,7 @@ fn (mut s PlaceSess) runner() {
 			return
 		}
 		s.p.mu.lock()
-		if r.cancelled || s.ended {
+		if r.cancelled || s.ended || s.p.quitting {
 			s.p.mu.unlock()
 			continue
 		}
@@ -611,7 +613,9 @@ fn (mut s PlaceSess) shipper() {
 			}
 			'want' {
 				s.send_file(o.m) or {
-					s.p.fail(s.id, 'result: ${err.msg()}')
+					if !s.is_over() {
+						s.p.fail(s.id, 'result: ${err.msg()}')
+					}
 					s.link.close()
 				}
 			}
@@ -826,6 +830,17 @@ fn (mut p Places) place_gaps_count() int {
 	return p.gaps.len
 }
 
+// place_stop_all stops the programs at the same time and returns when all are gone: one that ignores TERM takes 2 s, so 8 of
+// them one after the other would take 16 s.
+fn place_stop_all(procs []&Proc) {
+	mut ths := []thread{cap: procs.len}
+	for pr in procs {
+		mut prm := unsafe { pr }
+		ths << spawn prm.stop()
+	}
+	ths.wait()
+}
+
 // stop_jobs stops every program; held jobs are dropped (the hub asked to stop); the places stay and ask for work again.
 pub fn (mut p Places) stop_jobs() {
 	mut procs := []&Proc{}
@@ -850,24 +865,21 @@ pub fn (mut p Places) stop_jobs() {
 		}
 	}
 	p.mu.unlock()
-	for pr in procs {
-		mut prm := unsafe { pr }
-		prm.stop()
-	}
+	place_stop_all(procs)
 	for s in asks {
 		s.link.emit(Msg{ ev: 'ready' }) or {}
 	}
 }
 
-// quit stops every program, then ends the places: every thread is joined, no folder is left.
+// quit ends the places and their programs: every thread is joined, no folder is left. The connections are closed first, so
+// the hub hears nothing about the jobs that are interrupted: for it this Mac is lost, and they go back to waiting.
+// Each place then stops its own program (end), all at the same time.
 pub fn (mut p Places) quit() {
 	p.mu.lock()
 	p.quitting = true
-	p.mu.unlock()
-	p.stop_jobs()
-	p.mu.lock()
 	mut links := p.sess.map(it.link)
 	p.mu.unlock()
+	// a connection made after this moment is closed by session()
 	for mut l in links {
 		l.close()
 	}

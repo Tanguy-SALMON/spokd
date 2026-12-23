@@ -204,13 +204,22 @@ fn (mut p Pages) finish(mut m PageMac) {
 }
 
 // serve_conn serves one client of the hub: a Link of the chosen Mac, or the connection is closed at once when there is none.
+// A ready Link can die while it waits: it is dropped and the next one is picked, before any byte of the client is read.
 fn (mut p Pages) serve_conn(mut c net.TcpConn) {
-	mut m, mut l := p.pick() or {
-		c.close() or {}
+	for {
+		mut m, mut l := p.pick() or {
+			c.close() or {}
+			return
+		}
+		if l.is_dead() {
+			l.close()
+			p.finish(mut m)
+			continue
+		}
+		relay_pipe(mut c, mut l)
+		p.finish(mut m)
 		return
 	}
-	relay_pipe(mut c, mut l)
-	p.finish(mut m)
 }
 
 // serve (hub): listens on 127.0.0.1:port; each client is passed to the Mac with the fewest requests in progress, through one of

@@ -36,6 +36,7 @@ mut:
 	sent    map[string]int    // path -> times the file was sent
 	readies int
 	conns   int
+	ended   int     // connections read to their end: every message of them was heard
 	hold    bool    // true: `ready` is noted, no job given until give_waiting
 	waiting []&Link // links that said ready while hold
 	cut_on  string  // id: the link is closed when that job has started
@@ -160,6 +161,9 @@ fn (mut h FakeHub) serve(l &Link) {
 			if link_idle(err) {
 				continue
 			}
+			h.mu.lock()
+			h.ended++
+			h.mu.unlock()
 			return
 		}
 		h.on(mut lk, m, mut pending, mut job_of)
@@ -520,6 +524,88 @@ fn test_place_stop_jobs_stops_programs_and_places_stay() {
 	r.finish()
 }
 
+// quit is a lost Mac for the hub: it hears nothing about the interrupted jobs, so it puts them back to waiting.
+fn test_place_quit_says_nothing_about_the_jobs_it_interrupts() {
+	for round in 0 .. 3 {
+		mut r := rig_new('quit${round}')!
+		// 4 run (the last one ends well on TERM), 4 are held
+		for i in 0 .. 8 {
+			r.hub.add(FhJob{
+				id:  'q${i}'
+				run: if i == 3 { 'trap "exit 0" TERM; sleep 20 & wait' } else { 'sleep 20' }
+			})
+		}
+		r.start(4)
+		assert fh_wait(10, fn [r] () bool {
+			return r.p.jobs().len == 4 && r.hub.n_started() == 4 && r.hub.n_given() == 8
+		}), 'started ${r.hub.n_started()}, given ${r.hub.n_given()}'
+		r.p.quit()
+		assert r.p.jobs().len == 0
+		assert fh_wait(5, fn [r] () bool {
+			return r.hub.n_ended() == 4
+		}), 'the hub did not see the end of the 4 connections'
+		heard := r.hub.all_events()
+		println('quit with 4 running and 4 held jobs: the hub heard ${heard}, errors ${r.p.place_errors()}')
+		assert heard.len == 4 && heard.all(it.starts_with('started ')), 'the hub heard ${heard}'
+		assert r.p.place_errors().len == 0
+		r.finish()
+	}
+}
+
+// job_stubborn makes a job that ignores TERM: only KILL, after 2 s, ends it.
+fn job_stubborn(id string) FhJob {
+	return FhJob{
+		id:  id
+		run: 'trap "" TERM; echo deaf; sleep 20'
+	}
+}
+
+// deaf_running tells whether n programs run and all ignore TERM by now.
+fn deaf_running(mut p Places, n int) bool {
+	jobs := p.jobs()
+	return jobs.len == n && jobs.all(it.line == 'deaf')
+}
+
+// 8 programs that ignore TERM take 2 s each: stopped one after the other they would take 16 s.
+fn test_place_8_programs_that_ignore_term_are_stopped_at_the_same_time() {
+	mut r := rig_new('deaf')!
+	r.hub.hold = true // one job each: a place that connects first must not take a second one in advance
+	for i in 0 .. 8 {
+		r.hub.add(job_stubborn('s${i}'))
+	}
+	r.start(8)
+	assert fh_wait(10, fn [r] () bool {
+		return r.hub.n_waiting() == 8
+	}), 'the 8 places did not all ask'
+	r.hub.give_waiting()
+	mut p := r.p
+	assert fh_wait(10, fn [mut p] () bool {
+		return deaf_running(mut p, 8)
+	}), 'running: ${r.p.jobs()}'
+	t0 := time.sys_mono_now()
+	r.p.stop_jobs()
+	stop_s := f64(time.sys_mono_now() - t0) / 1e9
+	assert fh_wait(5, fn [r] () bool {
+		return r.hub.n_fails() == 8
+	}), 'failed: ${r.hub.n_fails()}'
+	assert r.hub.why_failed('s0') or { '' } == 'stopped'
+	// each place asked again when its first job started, so the 8 new ones go to 8 places
+	// the places stayed: 8 more, ended by quit this time
+	for i in 8 .. 16 {
+		r.hub.add(job_stubborn('s${i}'))
+	}
+	assert fh_wait(10, fn [mut p] () bool {
+		return deaf_running(mut p, 8)
+	}), 'running: ${r.p.jobs()}'
+	t1 := time.sys_mono_now()
+	r.p.quit()
+	quit_s := f64(time.sys_mono_now() - t1) / 1e9
+	println('8 programs that ignore TERM: stop_jobs ${stop_s:.2f} s, quit ${quit_s:.2f} s')
+	assert stop_s < 6, 'stop_jobs took ${stop_s} s'
+	assert quit_s < 6, 'quit took ${quit_s} s'
+	r.finish()
+}
+
 fn test_place_a_job_is_asked_for_while_results_are_still_leaving() {
 	mut r := rig_new('slow')!
 	r.hub.slow_ms = 25 // 40 pieces of 1 MB: more than 1 s to leave
@@ -714,6 +800,15 @@ fn (mut h FakeHub) n_conns() int {
 	return h.conns
 }
 
+// n_ended is the number of connections the hub has read to their end.
+fn (mut h FakeHub) n_ended() int {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.ended
+}
+
 // n_sent is how many times the file path was sent.
 fn (mut h FakeHub) n_sent(path string) int {
 	h.mu.lock()
@@ -747,4 +842,40 @@ fn (mut h FakeHub) cut_all() {
 	for mut l in links {
 		l.close()
 	}
+}
+
+// n_started is the number of jobs whose `started` came.
+fn (mut h FakeHub) n_started() int {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.started.len
+}
+
+// n_given is the number of jobs sent to a place.
+fn (mut h FakeHub) n_given() int {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.given.len
+}
+
+// n_fails is the number of failed jobs.
+fn (mut h FakeHub) n_fails() int {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.fails.len
+}
+
+// all_events returns everything said about jobs (`started`, `failed`, `done`), in order.
+fn (mut h FakeHub) all_events() []string {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.events.clone()
 }

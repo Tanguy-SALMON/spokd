@@ -565,6 +565,59 @@ fn test_relay_pages_used_link_replaced_20_in_a_row() {
 	assert before == after, 'slots still dialing'
 }
 
+// relay_test_dead_link offers the hub a ready `page` Link of Mac `name` whose spoke side has already closed.
+fn relay_test_dead_link(name string, mut p Pages) ! {
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0')!
+	addr := '127.0.0.1:${ln.addr()!.port()!}'
+	t := spawn fn (mut ln net.TcpListener) !&Link {
+		mut c := ln.accept()!
+		return link_accept(mut c, relay_test_key)
+	}(mut ln)
+	mut spoke := link_dial(addr, relay_test_key)!
+	l := t.wait()!
+	ln.close() or {}
+	spoke.close()
+	p.offer(name, l)
+}
+
+fn test_relay_pages_a_dead_ready_link_does_not_cost_the_request() {
+	base := relay_test_fds()
+	mut p := &Pages{}
+	// A is chosen first (no request, first name): its 3 ready Links are dead, then B serves
+	for _ in 0 .. 3 {
+		relay_test_dead_link('A', mut p)!
+	}
+	// B: two dead ones in front of its own 4 live ones
+	for _ in 0 .. 2 {
+		relay_test_dead_link('B', mut p)!
+	}
+	mut b := relay_test_mac('B', mut p)!
+	relay_test_wait_ready(mut p, 9)
+	port := relay_test_free_port()
+	mut ln := p.serve(port)!
+	t0 := time.ticks()
+	mut c, who := relay_test_hold(port)
+	took := time.ticks() - t0
+	println('RELAY 5 dead ready Links before a live one: served by "${who}" in ${took} ms')
+	assert who == 'B', 'the request met a dead Link and was lost'
+	assert took < 1000
+	p.mu.lock()
+	busy_a := (p.macs['A'] or { &PageMac{} }).busy
+	busy_b := (p.macs['B'] or { &PageMac{} }).busy
+	p.mu.unlock()
+	assert busy_a == 0 && busy_b == 1, 'requests in progress: A ${busy_a}, B ${busy_b}'
+	c.close() or {}
+	b.close()
+	p.gone('B')
+	// only dead Links left: refused, not kept waiting
+	relay_test_dead_link('A', mut p)!
+	mut d, none_there := relay_test_hold(port)
+	assert none_there == ''
+	d.close() or {}
+	ln.close() or {}
+	assert relay_test_settle(base) <= base
+}
+
 // relay_test_wait_ready waits (at most 1 s) until the hub holds at least `want` ready Links in all.
 fn relay_test_wait_ready(mut p Pages, want int) {
 	for _ in 0 .. 100 {

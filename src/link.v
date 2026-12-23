@@ -48,6 +48,9 @@ const link_head_len = 36
 // Largest length accepted before the payload is allocated: the data limit of frame.v plus room for the head.
 const link_payload_max = frame_max + 64 * 1024
 
+// Flags of the look of is_dead: MSG_PEEK (0x02 on every system; private in net) leaves the byte there, and it never waits.
+const link_peek = 0x02 | net.msg_dontwait
+
 // Link is one authenticated TCP connection. emit may be called from any thread, next from one thread only.
 // close may be called from any thread at any time, it also ends a next or an emit that is waiting.
 @[heap]
@@ -261,6 +264,19 @@ pub fn (mut l Link) emit(m Msg) ! {
 		l.close()
 		return error('link: write failed: ${err.msg()}')
 	}
+}
+
+// is_dead tells, without waiting and without reading anything away, whether the link is closed or the other side has
+// closed it. For a Link that has been kept unused. A Mac that vanished without a word (asleep, cable) is not seen here.
+fn (mut l Link) is_dead() bool {
+	l.enter() or { return true }
+	defer {
+		l.leave()
+	}
+	mut b := u8(0)
+	n := C.recv(l.handle, &b, 1, link_peek)
+	// 0 = closed by the other side; an error other than "nothing to read now" = cut
+	return n == 0 || (n < 0 && net.error_code() !in [net.error_eagain, net.error_ewouldblock])
 }
 
 // link_idle tells whether err is a read timeout.

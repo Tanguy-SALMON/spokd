@@ -380,6 +380,29 @@ fn test_link_close_wakes_a_waiting_next_and_timeout_keeps_the_link() {
 	d.close()
 }
 
+fn test_link_is_dead_looks_without_waiting_or_reading() {
+	mut d, mut l := link_test_pair()!
+	t0 := time.sys_mono_now()
+	assert !l.is_dead(), 'an idle link is alive'
+	assert f64(time.sys_mono_now() - t0) / 1e9 < 0.5, 'is_dead waited'
+	d.emit(link_test_msg('kept', 5))!
+	assert !l.is_dead()
+	m := l.next(2)! // the look took nothing away
+	assert m.job == 'kept' && m.att == 5
+	d.close()
+	mut dead := false
+	for _ in 0 .. 200 {
+		dead = l.is_dead()
+		if dead {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert dead, 'the other side has closed'
+	assert d.is_dead(), 'closed by this side'
+	l.close()
+}
+
 fn test_link_200_mb_both_ways_at_once() {
 	mut d, mut l := link_test_pair()!
 	piece := []u8{len: 1024 * 1024, init: u8(index % 251)}
