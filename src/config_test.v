@@ -1,0 +1,250 @@
+// config_test.v: tests of config.v. The real file of Backtestd (spokd.json) is read and its list of studies is compared with the one
+// of farm.sh; the strict rules (missing or unknown field, wrong type) and the key file are tested on temporary files.
+module main
+
+import os
+
+// config_test_real: the path of the real configuration of Backtestd.
+fn config_test_real() string {
+	return '/Users/admin/CompilePlayGround/Backtestd/spokd.json'
+}
+
+// config_test_tmp: a new empty temporary folder; the caller removes it.
+fn config_test_tmp(name string) string {
+	d := os.join_path(os.temp_dir(), 'spokd-config-test-${name}-${os.getpid()}')
+	os.rmdir_all(d) or {}
+	os.mkdir_all(d) or { panic(err) }
+	return d
+}
+
+// config_test_write: writes `text` as spokd.json in a new temp folder and returns the path.
+fn config_test_write(name string, text string) string {
+	d := config_test_tmp(name)
+	p := os.join_path(d, 'spokd.json')
+	os.write_file(p, text) or { panic(err) }
+	return p
+}
+
+const config_test_min = '{"places":{"hub":2},"kinds":{"k":{"run":"x {id}","needs":["a"],"results":["{dir}/r"]}}}'
+
+fn test_config_defaults_and_root() {
+	p := config_test_write('defaults', config_test_min)
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	c := config_load(p)!
+	assert c.root == os.real_path(os.dir(p))
+	assert c.hub_port == 8140
+	assert c.find_port == 8141
+	assert c.candles_port == 18121
+	assert c.candles_to == '127.0.0.1:8120'
+	assert c.pages_port == 18103
+	assert c.pages_to == '127.0.0.1:8102'
+	assert c.places['hub'] == 2
+	k := c.kinds['k']
+	assert k.run == 'x {id}'
+	assert k.needs == ['a']
+	assert k.results == ['{dir}/r']
+	assert k.list == '' && k.build == '' && k.dir == '' && k.after == ''
+	assert k.env.len == 0
+}
+
+fn test_config_missing_field_is_named() {
+	p := config_test_write('missing', '{"places":{"hub":2}}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	config_load(p) or {
+		assert err.msg().contains('kinds')
+		return
+	}
+	assert false, 'a missing "kinds" was accepted'
+}
+
+fn test_config_missing_kind_field_is_named() {
+	p := config_test_write('missingk',
+		'{"places":{"hub":2},"kinds":{"k":{"run":"x","results":[]}}}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	config_load(p) or {
+		assert err.msg().contains('needs') && err.msg().contains('k')
+		return
+	}
+	assert false, 'a missing "needs" was accepted'
+}
+
+fn test_config_unknown_field_is_named() {
+	p := config_test_write('unknown',
+		'{"places":{"hub":2},"hub_prot":1,"kinds":{"k":{"run":"x","needs":[],"results":[]}}}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	config_load(p) or {
+		assert err.msg().contains('hub_prot')
+		return
+	}
+	assert false, 'an unknown field was accepted'
+}
+
+fn test_config_unknown_kind_field_is_named() {
+	p := config_test_write('unknownk',
+		'{"places":{"hub":2},"kinds":{"k":{"run":"x","needs":[],"results":[],"rnu":"y"}}}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	config_load(p) or {
+		assert err.msg().contains('rnu') && err.msg().contains('k')
+		return
+	}
+	assert false, 'an unknown kind field was accepted'
+}
+
+fn test_config_wrong_types_are_refused() {
+	bad := [
+		'{"hub_port":"8140","places":{"hub":2},"kinds":{}}',
+		'{"hub_port":0,"places":{"hub":2},"kinds":{}}',
+		'{"hub_port":70000,"places":{"hub":2},"kinds":{}}',
+		'{"places":{"hub":-1},"kinds":{}}',
+		'{"places":{"hub":"2"},"kinds":{}}',
+		'{"places":{"hub":2},"kinds":{"k":{"run":3,"needs":[],"results":[]}}}',
+		'{"places":{"hub":2},"kinds":{"k":{"run":"x","needs":"a","results":[]}}}',
+		'{"places":{"hub":2},"kinds":{"k":{"run":"x","needs":[1],"results":[]}}}',
+		'{"places":{"hub":2},"kinds":{"k":{"run":"x","env":{"A":1},"needs":[],"results":[]}}}',
+		'[1,2]',
+		'{"places":{"hub":2},"kinds":',
+	]
+	for i, text in bad {
+		p := config_test_write('bad${i}', text)
+		config_load(p) or {
+			os.rmdir_all(os.dir(p)) or {}
+			continue
+		}
+		os.rmdir_all(os.dir(p)) or {}
+		assert false, 'accepted: ${text}'
+	}
+	config_load('/nonexistent/spokd.json') or { return }
+	assert false, 'a missing file was accepted'
+}
+
+fn test_config_fill() {
+	assert config_fill('run {id} ../{dir}/x', 'day-filter', 'results/a') == 'run day-filter ../results/a/x'
+	assert config_fill('{id}{id}', 'a', 'b') == 'aa'
+	// one pass: a value that holds a placeholder is not expanded again
+	assert config_fill('{dir} {id}', 'x', '{id}') == '{id} x'
+	assert config_fill('{unknown} {', 'a', 'b') == '{unknown} {'
+	assert config_fill('', 'a', 'b') == ''
+}
+
+// test_config_real_file: the real file of Backtestd loads and describes the "studies" kind of farm.sh.
+fn test_config_real_file() {
+	c := config_load(config_test_real())!
+	assert c.root == os.dir(config_test_real())
+	assert c.hub_port == 8140 && c.find_port == 8141
+	assert c.candles_port == 18121 && c.candles_to == '127.0.0.1:8120'
+	assert c.pages_port == 18103 && c.pages_to == '127.0.0.1:8102'
+	assert c.places['hub'] == 6 && c.places['m1'] == 8
+	k := c.kinds['studies']
+	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18121'
+	assert k.env['BACKTESTD_ALGOMATIC_SOURCE'] == '\$HOME/legacy-research'
+	assert k.run.contains('leaderboard-save {id} ../{dir}')
+	assert k.after.contains('survivors-best {id}')
+	assert k.results == ['{dir}/leaderboard', '{dir}/by-symbol']
+	// everything the program reads must exist on the hub
+	assert k.needs.len > 0
+	for n in k.needs {
+		assert os.exists(os.join_path(c.root, n)), 'needs: ${n} does not exist'
+	}
+}
+
+// config_test_sh: runs `cmd` in `dir` through sh and returns its output (the test fails when it does not exit 0).
+fn config_test_sh(dir string, cmd string) string {
+	r := os.exec(['/bin/sh', '-c', 'cd ${dir} && ${cmd}'])
+	assert r.exit_code == 0, '${cmd}: ${r.output}'
+	return r.output
+}
+
+// test_config_list_equals_farm: the list of the config (spokd_list.sh) is the list that farm.sh builds, line by line, in the same order.
+fn test_config_list_equals_farm() {
+	c := config_load(config_test_real())!
+	k := c.kinds['studies']
+	got := config_test_sh(c.root, k.list).trim_space().split_into_lines()
+	// the two pipelines of farm.sh "run" (light, then heavy), copied here and checked against the text of farm.sh below
+	light := "awk '/^reasons/{exit} NF>=2 && (\$2 ~ /^(2w|6w|6m)/) {print \$1}'"
+	heavy := 'awk \'/^reasons/{exit} NF>=2 && \$2=="heavy" {print \$1}\''
+	farm_text := os.read_file(os.join_path(c.root, 'backend', 'tools', 'farm.sh'))!
+	assert farm_text.contains(light.all_after('awk ').trim("'")), 'farm.sh no longer holds the light awk program'
+	assert farm_text.contains(heavy.all_after('awk ').trim("'")), 'farm.sh no longer holds the heavy awk program'
+	want := config_test_sh(c.root,
+		'(cd backend && bin/backtestd-lbsave lb-nightly --dry-run | ${light}; bin/backtestd-lbsave lb-nightly --dry-run | ${heavy})').trim_space().split_into_lines()
+	assert want.len > 0
+	assert got == want, 'config list (${got.len}) differs from the farm.sh list (${want.len})'
+}
+
+// test_config_dir: the "dir" command answers the folder leaderboard_save.sh gives, and {dir} fills into run and results.
+fn test_config_dir_and_results() {
+	c := config_load(config_test_real())!
+	k := c.kinds['studies']
+	id := 'day-filter'
+	dir := config_test_sh(c.root, config_fill(k.dir, id, '')).trim_space()
+	assert dir == 'results/research/_by-symbol/${id}' || dir.starts_with('results/research/'), dir
+	assert dir.ends_with('/${id}')
+	run := config_fill(k.run, id, dir)
+	assert run.contains('leaderboard-save ${id} ../${dir}')
+	res := k.results.map(config_fill(it, id, dir))
+	assert res == ['${dir}/leaderboard', '${dir}/by-symbol']
+}
+
+// test_key_create_and_reuse: a temporary HOME; the key is 32 random bytes, folder 700, file 600, the same on the second call.
+fn test_key_create_and_reuse() {
+	home := config_test_tmp('home')
+	old := os.getenv('HOME')
+	os.setenv('HOME', home, true)
+	defer {
+		os.setenv('HOME', old, true)
+		os.rmdir_all(home) or {}
+	}
+	k1 := key_load_or_create()!
+	assert k1.len == 32
+	dir := os.join_path(home, '.spokd')
+	file := os.join_path(dir, 'key')
+	assert os.stat(dir)!.mode & 0o777 == 0o700
+	assert os.stat(file)!.mode & 0o777 == 0o600
+	assert os.file_size(file) == 32
+	k2 := key_load_or_create()!
+	assert k1 == k2
+	// not all zero, and another home gives another key
+	mut nonzero := false
+	for b in k1 {
+		if b != 0 {
+			nonzero = true
+		}
+	}
+	assert nonzero
+	home2 := config_test_tmp('home2')
+	os.setenv('HOME', home2, true)
+	k3 := key_load_or_create()!
+	os.rmdir_all(home2) or {}
+	os.setenv('HOME', home, true)
+	assert k3 != k1
+}
+
+// test_key_wrong_size_is_an_error: a damaged key file is reported and never replaced.
+fn test_key_wrong_size_is_an_error() {
+	home := config_test_tmp('home3')
+	old := os.getenv('HOME')
+	os.setenv('HOME', home, true)
+	defer {
+		os.setenv('HOME', old, true)
+		os.rmdir_all(home) or {}
+	}
+	os.mkdir_all(os.join_path(home, '.spokd'))!
+	file := os.join_path(home, '.spokd', 'key')
+	os.write_file(file, 'short')!
+	key_load_or_create() or {
+		assert err.msg().contains(file)
+		assert os.read_file(file)! == 'short'
+		return
+	}
+	assert false, 'a key of 5 bytes was accepted'
+}

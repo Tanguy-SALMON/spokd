@@ -1,0 +1,275 @@
+// Tests of jobs.v: order, one holder per job, retry on the hub, lost Macs, restart, and 20,000 random operations.
+module main
+
+import os
+import rand
+
+fn jt_find(j Jobs, id string) Job {
+	for x in j.all {
+		if x.id == id {
+			return x
+		}
+	}
+	panic('job ${id} not found')
+}
+
+fn jt_count(j Jobs, st JobState) int {
+	mut n := 0
+	for x in j.all {
+		if x.state == st {
+			n++
+		}
+	}
+	return n
+}
+
+fn test_add_no_duplicate() ! {
+	mut j := Jobs{}
+	j.add('study', ['a', 'b'])
+	j.add('study', ['a', 'c'])
+	assert j.all.len == 3
+	j.take('m1', false, 1.0) or { panic('none') }
+	j.add('study', ['a', 'b']) // held and waiting: not added twice
+	assert j.all.len == 3
+}
+
+fn test_longest_first_unknown_before_known() ! {
+	mut j := Jobs{}
+	j.usual = {
+		'short': 5.0
+		'long':  500.0
+		'mid':   50.0
+	}
+	j.add('study', ['short', 'new', 'long', 'mid'])
+	order := [j.take('m', false, 0)?.id, j.take('m', false, 0)?.id, j.take('m', false, 0)?.id,
+		j.take('m', false, 0)?.id]
+	assert order == ['new', 'long', 'mid', 'short']
+	assert j.take('m', false, 0) == none
+}
+
+fn test_two_macs_never_same_job() ! {
+	mut j := Jobs{}
+	j.add('s', ['a', 'b'])
+	x := j.take('m1', false, 0)?
+	y := j.take('m2', false, 0)?
+	assert x.id != y.id
+	assert x.att == 1
+	assert j.take('m3', false, 0) == none
+}
+
+fn test_started_and_late_attempts() ! {
+	mut j := Jobs{}
+	j.add('s', ['a'])
+	x := j.take('m1', false, 1.0)?
+	assert !j.started('a', x.att + 1, 2.0)
+	assert j.started('a', x.att, 2.0)
+	assert jt_find(j, 'a').state == .running
+	assert !j.finished('a', x.att + 5, true, '', 3.0, false)
+	assert jt_find(j, 'a').state == .running
+}
+
+fn test_good_finish_updates_usual() ! {
+	mut j := Jobs{}
+	j.add('s', ['a'])
+	x := j.take('m1', false, 0)?
+	assert j.finished('a', x.att, true, '', 12.5, false)
+	assert jt_find(j, 'a').state == .done
+	assert j.usual['a'] == 12.5
+	assert !j.finished('a', x.att, true, '', 99.0, false) // second result ignored
+	assert j.usual['a'] == 12.5
+}
+
+fn test_failure_on_spoke_retries_on_hub_once() ! {
+	mut j := Jobs{}
+	j.add('s', ['a'])
+	x := j.take('m1', false, 0)?
+	assert j.finished('a', x.att, false, 'boom', 1.0, false)
+	w := jt_find(j, 'a')
+	assert w.state == .waiting && w.hub_only
+	assert j.take('m2', false, 1.0) == none // a spoke may not take it
+	y := j.take('hub', true, 1.0)?
+	assert y.att == 2
+	assert j.finished('a', y.att, false, 'boom hub', 1.0, true)
+	f := jt_find(j, 'a')
+	assert f.state == .failed && f.why == 'boom hub'
+}
+
+fn test_second_spoke_failure_is_final_even_if_taken_by_hub_only_flag() ! {
+	mut j := Jobs{}
+	j.add('s', ['a'])
+	mut x := j.take('m1', false, 0)?
+	j.finished('a', x.att, false, 'one', 1.0, false)
+	x = j.take('hub', true, 0)?
+	j.finished('a', x.att, false, 'two', 1.0, true)
+	assert jt_find(j, 'a').why == 'two'
+	assert jt_find(j, 'a').state == .failed
+}
+
+fn test_failure_on_hub_is_final() ! {
+	mut j := Jobs{}
+	j.add('s', ['a'])
+	x := j.take('hub', true, 0)?
+	assert j.finished('a', x.att, false, 'bad', 1.0, true)
+	assert jt_find(j, 'a').state == .failed
+}
+
+fn test_lost_is_not_a_failure() ! {
+	mut j := Jobs{}
+	j.add('s', ['a', 'b'])
+	x := j.take('m1', false, 0)?
+	j.started(x.id, x.att, 1.0)
+	y := j.take('m1', false, 0)?
+	j.lost('m1')
+	assert jt_count(j, .waiting) == 2
+	for t in j.all {
+		assert !t.hub_only
+		assert t.mac == ''
+	}
+	assert !j.finished(y.id, y.att, true, '', 1.0, false) // late result of a lost Mac
+	z := j.take('m2', false, 0)?
+	assert z.att == 2
+}
+
+fn test_released_and_to_release() ! {
+	mut j := Jobs{}
+	j.add('s', ['a', 'b'])
+	x := j.take('m1', false, 0)?
+	y := j.take('m1', false, 0)?
+	assert j.to_release('m1') == none // nothing held by another Mac
+	r := j.to_release('m2')?
+	assert r.mac == 'm1'
+	j.add('s', ['c'])
+	assert j.to_release('m2') == none // something waits
+	j.take('m2', false, 0)?
+	j.released(x.id, x.att + 1) // old attempt: ignored
+	j.released(x.id, x.att)
+	assert jt_find(j, x.id).state == .waiting
+	assert jt_find(j, y.id).state == .held
+}
+
+fn test_save_load_restart() ! {
+	dir := os.join_path(os.temp_dir(), 'spokd_jobs_test_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer { os.rmdir_all(dir) or {} }
+	path := os.join_path(dir, 'jobs.json')
+	mut j := Jobs{}
+	j.add('s', ['a', 'b', 'c', 'd'])
+	a := j.take('m1', false, 0)?
+	b := j.take('m1', false, 0)?
+	j.started(b.id, b.att, 1.0)
+	c := j.take('hub', true, 0)?
+	j.finished(c.id, c.att, true, '', 7.0, true)
+	j.save(path)!
+	assert !os.exists(path + '.tmp')
+	l := jobs_load(path)!
+	assert l.all.len == 4
+	assert l.usual[c.id] == 7.0
+	assert jt_find(l, c.id).state == .done
+	assert jt_find(l, a.id).state == .waiting
+	assert jt_find(l, b.id).state == .waiting
+	assert jt_find(l, a.id).mac == ''
+	assert jt_find(l, a.id).att == a.att
+	assert jt_load_missing(dir)
+}
+
+fn jt_load_missing(dir string) bool {
+	jobs_load(os.join_path(dir, 'nope.json')) or { return true }
+	return false
+}
+
+// jt_check verifies the invariants after one operation.
+fn jt_check(j Jobs, added map[string]bool, atts map[string]int, step int) {
+	mut seen := map[string]bool{}
+	for x in j.all {
+		assert x.id !in seen, 'step ${step}: ${x.id} twice'
+		seen[x.id] = true
+		match x.state {
+			.held, .running {
+				assert x.mac != '', 'step ${step}: held without Mac'
+			}
+			else {
+				assert x.mac == '', 'step ${step}: ${x.id} ${x.state} has Mac ${x.mac}'
+			}
+		}
+		assert x.att >= atts[x.id], 'step ${step}: attempt went back'
+	}
+	assert seen.len == added.len, 'step ${step}: a job disappeared'
+	for id, _ in added {
+		assert id in seen
+	}
+}
+
+fn test_random_operations() ! {
+	mut rng := rand.new_default(seed_: [u32(42), 7])
+	macs := ['hub', 'm1', 'm2']
+	mut j := Jobs{}
+	mut added := map[string]bool{}
+	mut atts := map[string]int{}
+	mut next_id := 0
+	for step in 0 .. 20000 {
+		mac := macs[rng.intn(3)!]
+		is_hub := mac == 'hub'
+		match rng.intn(9)! {
+			0 {
+				ids := [rng.intn(40)!, rng.intn(40)!].map('j${it}')
+				j.add('s', ids)
+				for id in ids {
+					added[id] = true
+				}
+				next_id++
+			}
+			1, 2 {
+				if t := j.take(mac, is_hub, f64(step)) {
+					assert t.att == atts[t.id] + 1, 'step ${step}: attempt not +1'
+					assert t.mac == mac
+					assert is_hub || !t.hub_only
+				}
+			}
+			3 {
+				x := j.all[rng.intn(j.all.len + 1)! % (j.all.len + 1)] or { Job{} }
+				j.started(x.id, x.att - rng.intn(2)!, f64(step))
+			}
+			4, 5 {
+				x := j.all[rng.intn(j.all.len + 1)! % (j.all.len + 1)] or { Job{} }
+				ok := rng.intn(3)! != 0
+				j.finished(x.id, x.att - rng.intn(2)!, ok, 'r', f64(rng.intn(100)!), is_hub)
+			}
+			6 {
+				x := j.all[rng.intn(j.all.len + 1)! % (j.all.len + 1)] or { Job{} }
+				j.released(x.id, x.att - rng.intn(2)!)
+			}
+			7 {
+				j.lost(mac)
+			}
+			else {
+				if t := j.to_release(mac) {
+					assert t.mac != mac
+					assert t.state == .held
+					assert jt_count(j, .waiting) == 0
+				}
+			}
+		}
+		for x in j.all {
+			atts[x.id] = x.att
+		}
+		jt_check(j, added, atts, step)
+	}
+	// The list always ends when Macs keep working: the hub and a spoke take and finish everything.
+	mut guard := 0
+	for jt_count(j, .waiting) + jt_count(j, .held) + jt_count(j, .running) > 0 {
+		guard++
+		assert guard < 10000, 'the list does not end'
+		j.lost('m2') // a Mac that held jobs is gone
+		for m in ['hub', 'm1'] {
+			if t := j.take(m, m == 'hub', 0) {
+				j.started(t.id, t.att, 0)
+				j.finished(t.id, t.att, guard % 2 == 0, 'drain', 1.0, m == 'hub')
+			}
+		}
+		// held by the Mac that is no longer taking: release by loss
+		j.lost('hub')
+		j.lost('m1')
+	}
+	jt_check(j, added, atts, -1)
+	assert jt_count(j, .done) + jt_count(j, .failed) == added.len
+}

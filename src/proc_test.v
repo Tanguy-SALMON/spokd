@@ -1,0 +1,184 @@
+// proc_test.v: tests of proc.v (start a program, exit code, live last line, stop kills the whole group).
+module main
+
+import os
+import time
+
+// proc_tmp makes an empty folder for one test; the caller removes it.
+fn proc_tmp(name string) string {
+	d := os.join_path(os.temp_dir(), 'spokd-proc-test-${name}-${os.getpid()}')
+	os.rmdir_all(d) or {}
+	os.mkdir_all(d) or { panic(err) }
+	return d
+}
+
+// proc_alive says whether a process with this pid exists (a zombie counts as existing).
+fn proc_alive(pid int) bool {
+	return os.system_args(['kill', '-0', pid.str()]) == 0
+}
+
+// proc_zombie says whether the pid is a zombie (state Z in ps).
+fn proc_zombie(pid int) bool {
+	r := os.exec(['ps', '-o', 'stat=', '-p', pid.str()])
+	return r.output.trim_space().starts_with('Z')
+}
+
+fn test_exit_0() {
+	d := proc_tmp('e0')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('echo hello', d, {}, os.join_path(d, 'log'))!
+	c1 := p.wait()
+	assert c1 == 0
+	assert os.read_file(os.join_path(d, 'log'))!.trim_space() == 'hello'
+}
+
+fn test_exit_3() {
+	d := proc_tmp('e3')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('echo oops 1>&2; exit 3', d, {}, os.join_path(d, 'log'))!
+	c2 := p.wait()
+	assert c2 == 3
+	assert os.read_file(os.join_path(d, 'log'))!.contains('oops') // errors go to the log too
+	c3 := p.wait()
+	assert c3 == 3 // a second wait gives the same answer
+}
+
+fn test_killed_by_signal() {
+	d := proc_tmp('sig')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('kill -9 \$\$', d, {}, os.join_path(d, 'log'))!
+	c4 := p.wait()
+	assert c4 == 128 + 9
+}
+
+fn test_missing_folder_is_an_error() {
+	d := proc_tmp('nodir')
+	defer { os.rmdir_all(d) or {} }
+	if _ := proc_start('echo x', os.join_path(d, 'absent'), {}, os.join_path(d, 'log')) {
+		assert false, 'a missing folder must be an error'
+	}
+}
+
+fn test_runs_in_folder_with_env_and_appends() {
+	d := proc_tmp('env')
+	defer { os.rmdir_all(d) or {} }
+	log := os.join_path(d, 'log')
+	os.write_file(log, 'before\n')!
+	mut p := proc_start('pwd; echo "\$SPOKD_X \$HOME"', d, {
+		'SPOKD_X': 'val 1'
+	}, log)!
+	c5 := p.wait()
+	assert c5 == 0
+	t := os.read_file(log)!
+	assert t.starts_with('before\n') // appended, not truncated
+	assert t.contains(os.real_path(d))
+	assert t.contains('val 1 ${os.getenv('HOME')}') // current environment plus env
+}
+
+fn test_last_line_live() {
+	d := proc_tmp('live')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('echo one; echo two; echo; sleep 30', d, {}, os.join_path(d, 'log'))!
+	mut seen := ''
+	for _ in 0 .. 200 {
+		seen = p.last_line()
+		if seen == 'two' {
+			break
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	assert seen == 'two' // last NON-EMPTY line, while the program still runs
+	p.stop()
+	c6 := p.wait()
+	assert c6 == 128 + 15
+}
+
+fn test_last_line_limits() {
+	d := proc_tmp('lim')
+	defer { os.rmdir_all(d) or {} }
+	// 100 KB of text then a long line: only the end of the log is read, the line is cut at 200.
+	long := 'b'.repeat(500)
+	mut p := proc_start('head -c 100000 /dev/zero | tr "\\0" "a"; echo; echo ${long}', d, {}, os.join_path(d, 'log'))!
+	c7 := p.wait()
+	assert c7 == 0
+	assert p.last_line().len == 200
+	assert p.last_line().starts_with('bbb')
+}
+
+fn test_child_of_child_is_gone_after_stop() {
+	d := proc_tmp('tree')
+	defer { os.rmdir_all(d) or {} }
+	pidf := os.join_path(d, 'pids')
+	// the program starts a shell which starts a sleep which ignores TERM (needs the KILL after 2 s)
+	cmd := 'sh -c \'trap "" TERM; sleep 61 & echo \$! >> ${pidf}; wait\' & echo \$! >> ${pidf}; sleep 62; wait'
+	mut p := proc_start(cmd, d, {}, os.join_path(d, 'log'))!
+	mut pids := []int{}
+	for _ in 0 .. 300 {
+		pids = os.read_lines(pidf) or { [] }.map(it.int())
+		if pids.len >= 2 {
+			break
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	assert pids.len == 2
+	for pid in pids {
+		assert proc_alive(pid)
+	}
+	t0 := time.now()
+	p.stop()
+	took := time.since(t0)
+	for pid in pids {
+		assert !proc_alive(pid), 'process ${pid} survived stop'
+	}
+	assert took < 4 * time.second
+	p.stop() // twice is safe
+	p.wait()
+	p.stop() // after the end is safe
+}
+
+fn test_stop_after_end_and_twice() {
+	d := proc_tmp('late')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('exit 0', d, {}, os.join_path(d, 'log'))!
+	c8 := p.wait()
+	assert c8 == 0
+	p.stop()
+	p.stop()
+	c9 := p.wait()
+	assert c9 == 0
+}
+
+fn test_wait_reacts_fast_and_idle() {
+	d := proc_tmp('fast')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('sleep 0.5', d, {}, os.join_path(d, 'log'))!
+	t0 := time.now()
+	c10 := p.wait()
+	assert c10 == 0
+	took := time.since(t0)
+	assert took >= 400 * time.millisecond
+	// 20 ms reaction + start of sh and sleep; 40 ms spare for a loaded machine
+	assert took < 560 * time.millisecond, 'wait took ${took} for a 0.5 s program'
+}
+
+fn test_50_short_programs_and_no_zombie() {
+	d := proc_tmp('many')
+	defer { os.rmdir_all(d) or {} }
+	pidf := os.join_path(d, 'pids')
+	t0 := time.now()
+	for i in 0 .. 50 {
+		// the program writes its own pid (the shell is the leader, no exec of another program)
+		mut p := proc_start('echo run ${i}; echo \$\$ >> ${pidf}', d, {}, os.join_path(d, 'log'))!
+		c11 := p.wait()
+		assert c11 == 0
+	}
+	pids := os.read_lines(pidf)!.map(it.int())
+	assert pids.len == 50
+	per := f64(time.since(t0).milliseconds()) / 50.0
+	eprintln('proc: 50 starts, ${per:.1f} ms per start+wait')
+	assert per < 200
+	for pid in pids {
+		assert !proc_zombie(pid), 'zombie ${pid}'
+	}
+	assert os.read_lines(os.join_path(d, 'log'))!.len == 50
+}
