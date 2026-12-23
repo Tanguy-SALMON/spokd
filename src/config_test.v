@@ -36,7 +36,7 @@ fn test_config_defaults_and_root() {
 	assert c.root == os.real_path(os.dir(p))
 	assert c.hub_port == 8140
 	assert c.find_port == 8141
-	assert c.candles_port == 18121
+	assert c.candles_port == 18122
 	assert c.candles_to == '127.0.0.1:8120'
 	assert c.pages_port == 18103
 	assert c.pages_to == '127.0.0.1:8102'
@@ -141,11 +141,11 @@ fn test_config_real_file() {
 	c := config_load(config_test_real())!
 	assert c.root == os.dir(config_test_real())
 	assert c.hub_port == 8140 && c.find_port == 8141
-	assert c.candles_port == 18121 && c.candles_to == '127.0.0.1:8120'
+	assert c.candles_port == 18122 && c.candles_to == '127.0.0.1:8120'
 	assert c.pages_port == 18103 && c.pages_to == '127.0.0.1:8102'
 	assert c.places['hub'] == 6 && c.places['m1'] == 8
 	k := c.kinds['studies']
-	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18121'
+	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18122'
 	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back
 	assert 'BACKTESTD_ALGOMATIC_SOURCE' !in k.env
 	assert k.env['BACKTESTD_CACHE_DIR'] == 'data/cache'

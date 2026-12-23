@@ -1,6 +1,6 @@
 // main_test.v: the commands of main.v, from start to end, as real programs: one hub, one spoke, and the command line.
-// The program is built from a copy of src/ in a temporary folder, by tools/build.sh. In that copy only, the ports that the spoke takes
-// from config.v are free ones (the real ones belong to the real apps), and the look for the nightly job sees nothing.
+// The program is built from a copy of src/ in a temporary folder, by tools/build.sh. In that copy only, the default ports of
+// config.v are free ones (the real ones belong to the real apps), and the look for the nightly job sees nothing.
 // HOME is a temporary folder: ~/.spokd of the user is never touched. At the end no program and no folder is left.
 module main
 
@@ -25,7 +25,7 @@ echo "end \$1" >> "\$TALLY"
 struct MtRig {
 	dir string
 mut:
-	ports []int // hub, find, candles, pages, and one where nothing listens
+	ports []int // hub, find, candles, pages, candles_to, pages_to, and two that only a spoke deaf to the hub would use
 }
 
 // mt_ports asks the system for n free ports.
@@ -70,10 +70,10 @@ fn mt_rig() !MtRig {
 	}
 	os.cp(root + '/tools/build.sh', dir + '/tools/build.sh')!
 	os.cp(root + '/v.mod', dir + '/v.mod')!
-	p := mt_ports(5)!
+	p := mt_ports(8)!
 	mt_swap(dir + '/src/config.v', 'find_port = 8141', 'find_port = ${p[1]}')!
-	mt_swap(dir + '/src/config.v', 'candles_port = 18121', 'candles_port = ${p[2]}')!
-	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[4]}'")!
+	mt_swap(dir + '/src/config.v', 'candles_port = 18122', 'candles_port = ${p[6]}')!
+	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[7]}'")!
 	mt_swap(dir + '/src/hub.v', "'/bin/ps', '-axo', 'command='", "'/usr/bin/true'")!
 	built := os.exec([dir + '/tools/build.sh'])
 	if built.exit_code != 0 {
@@ -82,7 +82,7 @@ fn mt_rig() !MtRig {
 	os.write_file(dir + '/app/bin/prog.sh', main_test_prog)!
 	os.write_file(dir + '/app/spokd.json', '{
 		"hub_port": ${p[0]}, "find_port": ${p[1]}, "candles_port": ${p[2]}, "pages_port": ${p[3]},
-		"candles_to": "127.0.0.1:${p[4]}", "pages_to": "127.0.0.1:${p[4]}", "places": {"hub": 2},
+		"candles_to": "127.0.0.1:${p[4]}", "pages_to": "127.0.0.1:${p[5]}", "places": {"hub": 2, "m1": 1},
 		"kinds": {"jobs": {"list": "for i in \$(seq 1 12); do [ -e out/j\$i/r.txt ] || echo j\$i; done", "run": "sh bin/prog.sh {id}", "env": {"TALLY": "${dir}/tally", "GATE": "${dir}/gate"},
 			"needs": ["bin"], "results": ["out/{id}"]}}}')!
 	return MtRig{
@@ -251,6 +251,61 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 	assert hub.code == 0 && spoke.code == 0
 	assert r.left() == ''
 	assert r.cmd(1, 'status').contains('no hub')
+}
+
+// mt_web answers every connection with `name` and what it received, until ln is closed.
+fn mt_web(mut ln net.TcpListener, name string) {
+	for {
+		mut c := ln.accept() or { return }
+		mut buf := []u8{len: 256}
+		n := c.read(mut buf) or { 0 }
+		c.write_string('${name} ${buf[..n].bytestr()}') or {}
+		c.close() or {}
+	}
+}
+
+// mt_ask sends text to a port of 127.0.0.1 and returns the first bytes of the answer; '' when there is none.
+fn mt_ask(port int, text string) string {
+	mut c := net.dial_tcp('127.0.0.1:${port}') or { return '' }
+	defer {
+		c.close() or {}
+	}
+	c.set_read_timeout(5 * time.second)
+	c.write_string(text) or { return '' }
+	mut buf := []u8{len: 256}
+	n := c.read(mut buf) or { 0 }
+	return buf[..n].bytestr()
+}
+
+fn test_main_the_spoke_follows_the_file_of_the_hub() {
+	mut r := mt_rig()!
+	mut candles := net.listen_tcp(.ip, '127.0.0.1:${r.ports[4]}')!
+	mut app := net.listen_tcp(.ip, '127.0.0.1:${r.ports[5]}')!
+	spawn mt_web(mut candles, 'candles')
+	spawn mt_web(mut app, 'page')
+	mut hub := r.start('hub.log', 'hub')!
+	r.says('hub.log', 'hub connected')
+	mut spoke := r.start('spoke.log', 'spoke', '--hub', '127.0.0.1:${r.ports[0]}', '--name', 'm1')!
+	r.says('hub.log', 'm1 connected')
+	want := ['1 places', 'candles SPY', 'page /a']
+	mut got := []string{}
+	for _ in 0 .. 100 {
+		log := os.read_file(r.dir + '/hub.log')!
+		got = [log.all_after('m1 connected, ').all_before('\n'), mt_ask(r.ports[2], 'SPY'),
+			mt_ask(r.ports[3], '/a')]
+		if got == want {
+			break
+		}
+		time.sleep(100 * time.millisecond)
+	}
+	spoke.signal_term()
+	spoke.wait()
+	hub.signal_term()
+	hub.wait()
+	candles.close()!
+	app.close()!
+	assert got == want
+	assert r.left() == ''
 }
 
 fn test_main_code_goes_to_a_new_mac() {

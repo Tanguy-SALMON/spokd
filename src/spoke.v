@@ -1,8 +1,9 @@
 // spoke.v: the life of one Mac that lends its processor (PLAN.md, "spoke.v"; SPOKD.md sections 2 to 4).
 // It finds the hub, keeps ONE `live` connection to it, says `alive` every second (also without work), and comes back by
 // itself after a cut. The work itself is in place.v (one connection per place), the candles and the pages in relay.v.
-// One connection is one round: find, dial, `hello`, new places, `alive` until the cut, then everything of that round is
-// closed and the next round starts 1 s later. The places have no heartbeat of their own, so they never outlive their round.
+// One connection is one round: find, dial, `hello`, the `config` of the hub, new places, `alive` until the cut, then
+// everything of that round is closed and the next round starts 1 s later. The places have no heartbeat of their own, so they
+// never outlive their round.
 // Threads of a round: the thread of spoke_run (sends `alive`, sees stop) and one reader (hears the hub).
 // The hub is a spoke too, under the name `hub`, with the real folder of the app as root and without relays.
 // Folders: ~/.spokd/tmp/<name> (files that arrive, emptied at the start and at the end) and ~/.spokd/logs/<name>.
@@ -36,11 +37,12 @@ const spoke_retry_ms = 1000
 // Granularity of the waits that must notice stop, a cut or the next `alive`.
 const spoke_tick_ms = 20
 
-// SpokeCfg says which relays this Mac runs: the port its programs ask for candles, and the address of its own Backtestd.
+// SpokeCfg is the body of `config`, the answer of the hub to the `hello` of a live connection: how this Mac works for it.
 pub struct SpokeCfg {
 pub:
-	candles_port int    // 0 = no candle relay (the hub itself)
-	pages_to     string // '' = no pages
+	candles_port int    // the port its programs ask for candles; 0 = no candle relay (the hub itself)
+	pages_to     string // the address of its own Backtestd; '' = no pages
+	places       int    // how many jobs at once
 }
 
 // SpokeAlive is the body of `alive` from a spoke.
@@ -59,21 +61,22 @@ struct Spoke {
 	root   string
 	tmp    string
 	logs   string
-	places int
-	cfg    SpokeCfg
+	places int // asked for on this Mac; 0 = the hub decides
 mut:
-	candles &net.TcpListener = unsafe { nil } // opened once, kept from round to round
-	said    string // last trouble printed: once, not every second (thread of spoke_run only)
-	mu      &sync.Mutex = sync.new_mutex()
-	addr    string  // the hub, while the live connection stands; '' = no hub
-	round   int     // number of the current round
-	links   []&Link // `candles` and `page` Links of this round, closed with it
+	candles      &net.TcpListener = unsafe { nil } // kept from round to round, as long as its port is the same
+	candles_port int    // the port of candles, 0 = not open
+	said         string // last trouble printed: once, not every second (thread of spoke_run only)
+	mu           &sync.Mutex = sync.new_mutex()
+	addr         string  // the hub, while the live connection stands; '' = no hub
+	round        int     // number of the current round
+	links        []&Link // `candles` and `page` Links of this round, closed with it
 }
 
 // spoke_run lends this Mac to the hub until `stop` gets a value or is closed; it returns when its programs are stopped and
 // its connections closed. find gives the address of the hub ("host:port") and must return within a few seconds, because
-// stop is not seen while it searches. root is the folder of the app on this Mac, made when absent.
-pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, cfg SpokeCfg, stop chan bool) {
+// stop is not seen while it searches. root is the folder of the app on this Mac, made when absent. places 0 = as many as the
+// hub says.
+pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, stop chan bool) {
 	base := os.join_path(os.home_dir(), '.spokd')
 	folder := name.replace('/', '_')
 	mut s := &Spoke{
@@ -83,7 +86,6 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		tmp:    os.join_path(base, 'tmp', folder)
 		logs:   os.join_path(base, 'logs', folder)
 		places: places
-		cfg:    cfg
 	}
 	mut awake := spoke_keep_awake() // before any socket is opened: a child inherits the open sockets
 	os.rmdir_all(s.tmp) or {} // left by a crash; absent is the normal case
@@ -166,13 +168,12 @@ fn (mut s Spoke) say(what string) {
 // when the hub was not reached. Without its candle port a Mac takes no work: every job would fail for lack of candles.
 fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	os.mkdir_all(s.root)!
-	s.open_candles()!
 	addr := find()!
 	if spoke_stopped(stop) {
 		return true
 	}
 	mut l := link_dial(addr, s.key)!
-	l.emit(s.hello('live')) or {
+	cfg := s.config(mut l) or {
 		l.close()
 		return err
 	}
@@ -181,11 +182,11 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	p.name = s.name
 	p.work(fn [mut s, round] () !&Link {
 		return link_dial(s.hub(round)!, s.key)
-	}, s.places)
-	if s.cfg.pages_to != '' {
+	}, cfg.places)
+	if cfg.pages_to != '' {
 		relay_page(fn [mut s, round] () !&Link {
 			return s.dial_page(round)
-		}, s.cfg.pages_to)
+		}, cfg.pages_to)
 	}
 	eprintln('spoke ${s.name}: connected to ${addr}')
 	s.said = ''
@@ -200,6 +201,18 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 		s.say('connection lost: ${<-lost}')
 	}
 	return stopped
+}
+
+// config says `hello` on a new live connection, reads the answer of the hub and opens the candle port it names.
+fn (mut s Spoke) config(mut l Link) !SpokeCfg {
+	l.emit(s.hello('live'))!
+	m := l.next(hub_hello_s)!
+	if m.ev != 'config' {
+		return error('"${m.ev}" before config')
+	}
+	cfg := json2.decode[SpokeCfg](m.body) or { return error('bad config: ${err.msg()}') }
+	s.open_candles(cfg.candles_port)!
+	return cfg
 }
 
 // hello is the first message of a connection of this Mac.
@@ -293,17 +306,27 @@ fn (mut s Spoke) dial_page(round int) !&Link {
 	return error('no hub')
 }
 
-// open_candles listens on the candle port of this Mac, once. A request that comes while there is no hub is closed at once.
-fn (mut s Spoke) open_candles() ! {
-	if s.cfg.candles_port == 0 || !isnil(s.candles) {
+// open_candles listens on the candle port of this Mac; the one of an earlier round stays open when it is the same, else it
+// is closed. A request that comes while there is no hub is closed at once.
+fn (mut s Spoke) open_candles(port int) ! {
+	if port == s.candles_port {
 		return
 	}
-	s.candles = relay_candles(s.cfg.candles_port, fn [mut s] () !&Link {
+	if !isnil(s.candles) {
+		s.candles.close() or {}
+		s.candles = unsafe { nil }
+		s.candles_port = 0
+	}
+	if port == 0 {
+		return
+	}
+	s.candles = relay_candles(port, fn [mut s] () !&Link {
 		s.mu.lock()
 		round := s.round
 		s.mu.unlock()
 		return s.dial('candles', round)
-	}) or { return error('candle port ${s.cfg.candles_port}: ${err.msg()}') }
+	}) or { return error('candle port ${port}: ${err.msg()}') }
+	s.candles_port = port
 	// the programs of the jobs must not inherit it: one that outlives a killed spoke would keep the port busy
 	C.fcntl(s.candles.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
 }

@@ -25,7 +25,7 @@ fn testsuite_begin() {
 	if addr != '' {
 		spoke_run('kid', fn [addr] () !string {
 			return addr
-		}, hub_test_key, os.getenv('HUB_TEST_ROOT'), 2, SpokeCfg{}, chan bool{cap: 1})
+		}, hub_test_key, os.getenv('HUB_TEST_ROOT'), 2, chan bool{cap: 1})
 		exit(0)
 	}
 }
@@ -108,7 +108,7 @@ fn (mut r HtRig) spoke(name string, n int) {
 	stop := chan bool{cap: 1}
 	r.spokes << HtSpoke{stop, spawn spoke_run(name, fn [addr] () !string {
 		return addr
-	}, hub_test_key, '${r.dir}/${name}', n, SpokeCfg{}, stop)}
+	}, hub_test_key, '${r.dir}/${name}', n, stop)}
 }
 
 // finish stops everything; nothing may remain. Returns how long the hub took to close.
@@ -856,12 +856,13 @@ fn test_hub_candles_pages_and_beacon() {
 	mut web := net.listen_tcp(.ip, '127.0.0.1:0')!
 	ec := spawn ht_echo(mut candles, 1, 'candles')
 	ew := spawn ht_echo(mut web, 1, 'page')
+	port := ht_port()
 	mut r := ht_rig('relay', 1, {
 		'jobs': Kind{
 			dir:     'echo data/{id}'
 			run:     'echo "\$URL" > url.txt; mkdir -p {dir}/here'
 			env:     {
-				'URL': 'http://127.0.0.1:18999/{id}'
+				'URL': 'http://127.0.0.1:${port}/{id}'
 			}
 			results: ['url.txt']
 		}
@@ -871,8 +872,13 @@ fn test_hub_candles_pages_and_beacon() {
 		...r.cfg
 		pages_port:   ht_port()
 		find_port:    ht_port()
-		candles_port: 18999
+		candles_port: port
 		candles_to:   '127.0.0.1:${candles.addr()!.port()!}'
+		pages_to:     '127.0.0.1:${web.addr()!.port()!}'
+		places:       {
+			'hub': 1
+			'a':   2
+		}
 	}
 	r.start()!
 	assert r.places_ready(1)
@@ -883,11 +889,10 @@ fn test_hub_candles_pages_and_beacon() {
 	addr := beacon_find(hub_test_key, r.cfg.find_port, 5)!
 	assert addr.ends_with(':${r.hub.port}'), addr
 	assert ht_ask(r.cfg.pages_port, 'x')! == '', 'no spoke: closed at once'
-	port := ht_port()
 	stop := chan bool{cap: 1}
 	r.spokes << HtSpoke{stop, spawn spoke_run('a', fn [addr] () !string {
 		return addr
-	}, hub_test_key, '${r.dir}/a', 1, SpokeCfg{port, '127.0.0.1:${web.addr()!.port()!}'}, stop)}
+	}, hub_test_key, '${r.dir}/a', 0, stop)}
 	mut h := r.hub
 	assert ht_wait(5, fn [mut h] () bool {
 		h.mu.lock()
@@ -896,6 +901,9 @@ fn test_hub_candles_pages_and_beacon() {
 		}
 		return h.used.len == 4
 	})
+	assert h.view().macs.map(it.places) == [1, 2], 'the hub, and a with its entry'
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3}, 'asked for on the spoke'
+	assert h.spoke_cfg(PlaceHello{ name: 'b', cores: 8 }, false).places == 8, 'no entry: its cores'
 	assert ht_ask(port, 'NVDA')! == 'candles NVDA'
 	assert ht_ask(r.cfg.pages_port, 'board')! == 'page board'
 	ec.wait()

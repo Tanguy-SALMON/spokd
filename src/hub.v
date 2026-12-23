@@ -230,7 +230,7 @@ fn (mut h Hub) start_threads(mut ln net.TcpListener, mut own net.TcpListener) ! 
 	h.threads << spawn h.after_loop()
 	h.threads << spawn spoke_run(jobs_hub_name, fn [addr] () !string {
 		return addr
-	}, own_key, h.cfg.root, h.own_places(), SpokeCfg{}, h.own_stop)
+	}, own_key, h.cfg.root, h.own_places(), h.own_stop)
 	if h.cfg.find_port > 0 {
 		h.threads << spawn beacon_send(h.key, h.port, h.cfg.find_port, h.air_stop)
 	}
@@ -712,7 +712,7 @@ fn (mut h Hub) talk(mut l Link, id int, own bool, local bool) !bool {
 		return error('a spoke cannot be named "${hello.name}"')
 	}
 	match hello.use {
-		'live' { h.live(mut l, hello) }
+		'live' { h.live(mut l, hello, own)! }
 		'place' { h.place(mut l, id, hello.name, own)! }
 		'page' { return h.offer(l, hello.name) }
 		'candles' { h.candles(mut l)! }
@@ -826,11 +826,12 @@ fn (mut h Hub) user_run(m Msg) !Msg {
 
 // live hears a Mac until it is cut or silent for 10 s, and says `alive` every second. This one thread does both: it wakes
 // with each message of the spoke, or after a second, so a Mac that no longer reads delays nobody else.
-fn (mut h Hub) live(mut l Link, hello PlaceHello) {
+fn (mut h Hub) live(mut l Link, hello PlaceHello, own bool) ! {
+	cfg := h.spoke_cfg(hello, own)
 	mut m := &HubMac{
 		name:   hello.name
 		cores:  hello.cores
-		places: hello.places
+		places: cfg.places
 		link:   l
 	}
 	h.mu.lock()
@@ -839,11 +840,33 @@ fn (mut h Hub) live(mut l Link, hello PlaceHello) {
 	if old.name != '' {
 		h.lost(mut old, 'connected again') // the cut of the old connection was not seen yet
 	}
+	// before the Mac is known to the other threads: `config` is the first message it hears
+	l.emit(Msg{ ev: 'config', body: json2.encode(cfg) })!
 	h.mu.lock()
 	h.macs[hello.name] = m
 	h.mu.unlock()
 	eprintln('hub: ${m.name} connected, ${m.places} places')
 	h.lost(mut m, h.hear(mut l, mut m))
+}
+
+// spoke_cfg is what a Mac is told after its `hello`. Its places: the number it asks for, else its entry in the configuration,
+// else one per core. The hub itself needs no relay.
+fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
+	places := if hello.places > 0 {
+		hello.places
+	} else {
+		h.cfg.places[hello.name] or { hello.cores }
+	}
+	if own {
+		return SpokeCfg{
+			places: places
+		}
+	}
+	return SpokeCfg{
+		candles_port: h.cfg.candles_port
+		pages_to:     h.cfg.pages_to
+		places:       places
+	}
 }
 
 // hear is the loop of live; it returns why it ended.

@@ -55,7 +55,7 @@ struct PlaceHello {
 	use    string
 	name   string
 	cores  int
-	places int
+	places int // 0 = the hub decides
 }
 
 // PlaceWant is the body of `want`: the path (relative to the root) of a file the other side asks for.

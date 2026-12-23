@@ -30,7 +30,8 @@ mut:
 	given  int
 	events []string // 'ev job att' of every other event
 	pages  &Pages = &Pages{}
-	web    string // where the candles go
+	web    string   // where the candles go
+	cfg    SpokeCfg // what it tells a spoke; its places count only when the spoke asks for none
 }
 
 // sh_now is the monotonic clock in seconds.
@@ -102,6 +103,11 @@ fn (mut h ShHub) serve(l &Link) {
 	h.mu.lock()
 	h.hellos << hello
 	if hello.use == 'live' {
+		cfg := SpokeCfg{
+			...h.cfg
+			places: if hello.places > 0 { hello.places } else { h.cfg.places }
+		}
+		lk.emit(Msg{ ev: 'config', body: json2.encode(cfg) }) or {}
 		h.lives << l
 	}
 	web := h.web
@@ -267,13 +273,14 @@ fn sh_rig(name string) !ShRig {
 	}
 }
 
-// begin starts the spoke `m1` with n places.
+// begin starts the spoke `m1` with n places (0 = the ones of cfg); cfg is what the hub tells it.
 fn (mut r ShRig) begin(n int, cfg SpokeCfg) {
+	r.hub.cfg = cfg
 	addr := '127.0.0.1:${r.hub.port}'
 	find := fn [addr] () !string {
 		return addr
 	}
-	r.run = spawn spoke_run('m1', find, spoke_test_key, os.join_path(r.dir, 'root'), n, cfg, r.stop)
+	r.run = spawn spoke_run('m1', find, spoke_test_key, os.join_path(r.dir, 'root'), n, r.stop)
 }
 
 // finish stops the spoke and returns how long it took; nothing of it may remain.
@@ -547,6 +554,37 @@ fn test_spoke_candles_and_pages_go_through_also_after_a_restart_of_the_hub() {
 	source.close()!
 	app.close()!
 	assert sh_ask(candles_port, 'x') == 'no listener'
+}
+
+fn test_spoke_a_changed_config_applies_at_the_next_connection() {
+	mut r := sh_rig('config')!
+	mut h := r.hub
+	mut source, source_port := sh_listen()!
+	spawn sh_web(mut source, 'candles')
+	h.web = '127.0.0.1:${source_port}'
+	mut free, one := sh_listen()!
+	mut free2, two := sh_listen()!
+	free.close()!
+	free2.close()!
+	r.begin(0, SpokeCfg{ candles_port: one, places: 1 })
+	assert sh_wait(5, fn [mut h] () bool {
+		return h.uses('place') == 1
+	})
+	assert sh_ask(one, 'SPY') == 'candles:SPY'
+	h.close()
+	h.cfg = SpokeCfg{
+		candles_port: two
+		places:       3
+	}
+	h.start()!
+	assert sh_wait(8, fn [mut h] () bool {
+		return h.uses('live') == 2 && h.uses('place') == 1 + 3
+	}), '${h.uses('place')} places'
+	assert sh_ask(two, 'SPY') == 'candles:SPY'
+	assert sh_ask(one, 'SPY') == 'no listener'
+	r.finish()
+	source.close()!
+	assert sh_ask(two, 'x') == 'no listener'
 }
 
 fn test_spoke_a_silent_hub_leaves_no_thread_and_no_descriptor() {

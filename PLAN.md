@@ -111,8 +111,8 @@ pub fn (mut p Pages) serve(port int) !&net.TcpListener                  // 127.0
 pub fn relay_page(dial fn () !&Link, to string)                         // spoke: keeps 4 `page` Links ready, connects each used one to `to`
 
 // spoke.v
-pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, cfg SpokeCfg, stop chan bool)
-pub struct SpokeCfg { pub: candles_port int  pages_to string }          // candles_port 0 = no candle relay (the hub itself)
+pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, stop chan bool)  // places 0 = as the hub says
+pub struct SpokeCfg { pub: candles_port int  pages_to string  places int }  // body of `config`; port 0 = no candle relay (the hub itself)
 
 // hub.v
 @[heap] pub struct Hub { ... }
@@ -125,11 +125,13 @@ pub fn (mut h Hub) close()
 
 ## Events
 
-The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page"|"user","name":"m1","cores":8,"places":8}`. A `user` connection is the command line on
+The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page"|"user","name":"m1","cores":8,"places":8}`
+(on `live`, `places` 0 = the hub decides). A `user` connection is the command line on
 the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view` every second.
 
 | Event | On | From | Content |
 |---|---|---|---|
+| `config` | live | hub, once, right after `hello` | `{"candles_port","pages_to","places"}` from its `spokd.json`; `places` = the number in `hello`, else the entry of that Mac, else its cores. A change applies at the next connection |
 | `alive` | live | both, every 1 s | spoke: `{"load","mem_free_mb","jobs":[{"id","seconds","line"}],"gap_s"}` |
 | `release` / `released` / `kept` | live | hub / spoke / spoke | give back a held job; the spoke decides, it alone knows whether it started |
 | `stop` | live | hub | stop every job |

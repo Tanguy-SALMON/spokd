@@ -9,7 +9,6 @@
 module main
 
 import os
-import runtime
 import term
 import x.json2
 
@@ -169,8 +168,8 @@ fn main_spoke(opt map[string]string) ! {
 	if name in ['', jobs_hub_name] {
 		return error('a spoke cannot be named "${name}"')
 	}
-	places := if n := opt['places'] { n.int() } else { runtime.nr_cpus() }
-	if places < 1 {
+	places := (opt['places'] or { '0' }).int() // 0 = as many as the hub says
+	if 'places' in opt && places < 1 {
 		return error('--places must be a number from 1')
 	}
 	mut addr := opt['hub'] or { '' }
@@ -185,10 +184,7 @@ fn main_spoke(opt map[string]string) ! {
 		} else {
 			beacon_find(key, config_default_find_port, main_find_s)!
 		}
-	}, key, main_dir('work'), places, SpokeCfg{
-		candles_port: config_default_candles_port
-		pages_to:     config_default_pages_to
-	}, stop)
+	}, key, main_dir('work'), places, stop)
 	main_wait()
 	eprintln('spoke ${name}: stopping')
 	stop <- true

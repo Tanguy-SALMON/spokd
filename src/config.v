@@ -37,7 +37,7 @@ pub:
 
 const config_default_hub_port = 8140 // spokd hub: where the spokes connect (TCP)
 const config_default_find_port = 8141 // where a spoke listens for the hub's beacon (UDP)
-const config_default_candles_port = 18121 // on a spoke: the relay of Candlesourcd (the programs ask 127.0.0.1 here)
+const config_default_candles_port = 18122 // on a spoke: the relay of Candlesourcd (the programs ask 127.0.0.1 here)
 const config_default_candles_to = '127.0.0.1:8120' // on the hub: the real Candlesourcd
 const config_default_pages_port = 18103 // on the hub: the relay of page requests to a spoke
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
