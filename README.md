@@ -1,10 +1,7 @@
-# Farm
+# Spokd
 
-Farm makes several Macs work as one: it spreads long calculations over every Mac you have added.
+One hub, many spokes: several Macs share the long calculations and the pages of Backtestd.
 
-It is a separate V program with its own git repository, like Tradecore. Each app describes its machines and its kinds of job in a
-`farm.json`; Backtestd is the first one.
+A V program with its own git repository, like Tradecore, built on the principles of [cote](https://github.com/dashersw/cote) (MIT).
 
-Status, 2026-12-23: plan written, program not built yet. The working first version is `Backtestd/backend/tools/farm.sh`.
-
-What it does, how it works and the plan: [FARM.md](FARM.md).
+Status, 2026-12-23: being built. What it does, how it works and the plan: [SPOKD.md](SPOKD.md).
