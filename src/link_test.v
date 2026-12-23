@@ -554,3 +554,101 @@ fn test_link_next_0_waits_longer_than_a_stall_when_idle() {
 	d.close()
 	l.close()
 }
+
+fn test_link_write_timeout_after_the_handshake_is_30s() {
+	mut d, mut l := link_test_pair()!
+	assert d.conn.write_timeout() == 30 * time.second
+	assert l.conn.write_timeout() == 30 * time.second
+	d.close()
+	l.close()
+}
+
+// link_test_fill emits 1 MB messages that nobody reads until emit fails, and says why (a thread body).
+fn link_test_fill(mut l Link, done chan string) {
+	piece := []u8{len: 1024 * 1024}
+	for _ in 0 .. 256 {
+		l.emit(Msg{ ev: 'piece', data: piece }) or {
+			done <- err.msg()
+			return
+		}
+	}
+	done <- 'all sent'
+}
+
+// link_test_result waits for the text of link_test_fill, at most wait_s seconds.
+fn link_test_result(done chan string, wait_s int) string {
+	mut why := 'still blocked'
+	select {
+		s := <-done {
+			why = s
+		}
+		wait_s * time.second {
+		}
+	}
+	return why
+}
+
+fn test_link_emit_gives_up_when_the_other_side_stops_reading() {
+	mut d, mut l := link_test_pair()!
+	d.conn.set_write_timeout(time.second) // the 30 s of the link, shortened for the test
+	done := chan string{cap: 1}
+	t0 := time.sys_mono_now()
+	t := spawn link_test_fill(mut d, done)
+	why := link_test_result(done, 10)
+	took := f64(time.sys_mono_now() - t0) / 1e9
+	println('LINK stalled reader: emit ended after ${took:.2f} s: ${why}')
+	l.close() // also frees an emit that is still blocked
+	t.wait()
+	assert why.starts_with('link: write failed')
+	d.emit(link_test_msg('x', 0)) or {
+		assert err.msg() == 'link: closed'
+		d.close()
+		return
+	}
+	assert false
+}
+
+fn test_link_close_ends_a_blocked_emit() {
+	mut d, mut l := link_test_pair()!
+	done := chan string{cap: 1}
+	t := spawn link_test_fill(mut d, done)
+	assert link_test_result(done, 1) == 'still blocked'
+	t0 := time.sys_mono_now()
+	d.close()
+	why := link_test_result(done, 10)
+	println('LINK close with a blocked emit: ended after ${f64(time.sys_mono_now() - t0) / 1e9:.3f} s: ${why}')
+	l.close()
+	t.wait()
+	assert why.starts_with('link: write failed')
+}
+
+// link_test_close_race closes l while its next returns by itself, then opens a new pair (which may get the descriptor
+// number of l) and checks that the close did not shut the new connection down.
+fn link_test_close_race() ! {
+	mut d, mut l := link_test_pair()!
+	reader := spawn fn (mut l Link) {
+		l.next(5) or {}
+	}(mut l)
+	time.sleep(20 * time.millisecond)
+	closer := spawn fn (mut l Link) {
+		l.close()
+	}(mut l)
+	time.sleep(20 * time.millisecond)
+	d.emit(link_test_msg('wake', 0)) or {}
+	reader.wait()
+	mut d2, mut l2 := link_test_pair()!
+	closer.wait()
+	d2.emit(link_test_msg('alive', 1))!
+	assert l2.next(5)!.job == 'alive'
+	l2.emit(link_test_msg('alive', 2))!
+	assert d2.next(5)!.att == 2
+	d.close()
+	d2.close()
+	l2.close()
+}
+
+fn test_link_close_never_shuts_down_a_reused_descriptor() {
+	for _ in 0 .. 5 {
+		link_test_close_race()!
+	}
+}

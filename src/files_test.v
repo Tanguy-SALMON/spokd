@@ -375,3 +375,46 @@ fn test_cache_forgets_deleted_files() {
 	m2 := json2.decode[map[string]FilesCacheEntry](os.read_file(cache)!)!
 	assert m2.len == 0, 'cache after missing: ${m2.keys()}'
 }
+
+// ft_list_many changes one file and lists it, `times` times: every turn writes the sha cache of the root.
+// It answers the errors met, so the test thread can show them.
+fn ft_list_many(root string, name string, times int) []string {
+	mut errs := []string{}
+	for i in 0 .. times {
+		text := '${name} ${i}'
+		os.write_file(os.join_path(root, name), text) or {
+			errs << err.msg()
+			continue
+		}
+		refs := files_list(root, [name]) or {
+			errs << err.msg()
+			continue
+		}
+		if refs.len != 1 || refs[0].sha != sha256.hexhash(text) {
+			errs << 'wrong ref of ${name} at turn ${i}: ${refs}'
+		}
+		files_missing(root, refs)
+	}
+	return errs
+}
+
+// test_two_threads_list_one_root_without_error: the temporary cache file of one thread was the one of the
+// other, so the second rename found nothing.
+fn test_two_threads_list_one_root_without_error() {
+	root := ft_dir('threads')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	a := spawn ft_list_many(root, 'a.txt', 200)
+	b := spawn ft_list_many(root, 'b.txt', 200)
+	ea := a.wait()
+	eb := b.wait()
+	println('2 threads x 200 files_list on one root: ${ea.len} and ${eb.len} errors')
+	assert ea.len == 0, ea[0]
+	assert eb.len == 0, eb[0]
+	// the cache left is whole, and no temporary file stays
+	json2.decode[map[string]FilesCacheEntry](os.read_file(os.join_path(root, files_cache_name))!)!
+	mut names := os.ls(root)!
+	names.sort()
+	assert names == [files_cache_name, 'a.txt', 'b.txt']
+}

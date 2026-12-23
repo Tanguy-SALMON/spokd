@@ -6,6 +6,7 @@
 module main
 
 import os
+import sync
 import x.json2
 
 #include <CommonCrypto/CommonDigest.h>
@@ -130,10 +131,12 @@ fn files_load_cache(root string) map[string]FilesCacheEntry {
 	return json2.decode[map[string]FilesCacheEntry](text) or { map[string]FilesCacheEntry{} }
 }
 
-// files_save_cache writes the cache to a temporary file, then renames it over the old one.
+// files_save_cache writes the cache to a temporary file, then renames it over the old one. The temporary name holds the
+// process and the thread, so two savers of one root never share it; the last rename wins, and a line lost that way is
+// only a sha computed again.
 fn files_save_cache(root string, m map[string]FilesCacheEntry) ! {
 	final := os.join_path(root, files_cache_name)
-	tmp := '${final}.tmp${os.getpid()}'
+	tmp := '${final}.tmp${os.getpid()}-${sync.thread_id()}'
 	os.write_file(tmp, json2.encode(m))!
 	os.rename(tmp, final) or {
 		os.rm(tmp) or {}

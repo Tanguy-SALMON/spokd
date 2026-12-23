@@ -4,7 +4,8 @@
 // frame (frame.v), the counters start at 0 for each direction.
 // A stranger gets 32 random bytes and nothing else; the listener reads nothing more, and allocates nothing large,
 // before the proof is accepted, and the whole handshake has 5 s, however slowly the bytes come.
-// A frame that stops half way is given up after 10 s without a byte, also by next(0).
+// A frame that stops half way is given up after 10 s without a byte, also by next(0). After the handshake a write that
+// waits 30 s without room is given up too.
 // Tests: src/link_test.v.
 module main
 
@@ -21,6 +22,10 @@ const link_handshake_s = 5
 
 // Longest silence allowed inside a frame that has begun: the 10 s after which SPOKD.md calls a Mac lost.
 const link_stall_s = 10
+
+// Longest wait of a write for room after the handshake: a Mac that no longer reads must not block emit for ever.
+// Well above link_stall_s, so a Mac that is only busy for a moment is not cut.
+const link_write_timeout_s = 30
 
 // Label of the proof of the side that dials; differs from the other so a proof sent back (reflection) is refused.
 const link_label_dial = 'spokd1 proof dial'
@@ -116,8 +121,12 @@ fn link_read_until(mut c net.TcpConn, n int, end u64) ![]u8 {
 	return buf
 }
 
-// link_new wraps an authenticated connection; the descriptor is kept for close.
-fn link_new(mut c net.TcpConn, key []u8, dialer bool) &Link {
+// link_new wraps an authenticated connection and keeps the descriptor for close. The socket becomes non-blocking:
+// V applies a write timeout only then (a blocking send waits for ever); reads then wait with select, same timeouts.
+fn link_new(mut c net.TcpConn, key []u8, dialer bool) !&Link {
+	net.set_blocking(c.sock.handle, false)!
+	c.is_blocking = false
+	c.set_write_timeout(link_write_timeout_s * time.second)
 	return &Link{
 		conn:    c
 		key:     key
@@ -169,7 +178,10 @@ fn link_start(mut c net.TcpConn, key []u8, dialer bool) !&Link {
 		c.close() or {}
 		return error('link: handshake failed: ${err.msg()}')
 	}
-	return link_new(mut c, ck, dialer)
+	return link_new(mut c, ck, dialer) or {
+		c.close() or {}
+		return error('link: ${err.msg()}')
+	}
 }
 
 // link_dial connects to addr ("host:port") and proves the key to the listener; an error when the listener
@@ -224,8 +236,9 @@ pub fn (mut l Link) close() {
 	if now {
 		l.fd_shut = true
 	}
-	l.smu.unlock()
+	// Under the mutex (shutdown does not wait): leave() cannot close the descriptor before, so its number cannot be reused.
 	net.shutdown(l.handle)
+	l.smu.unlock()
 	if now {
 		l.conn.close() or {}
 	}

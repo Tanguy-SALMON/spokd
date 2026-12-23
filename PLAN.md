@@ -171,3 +171,6 @@ the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view`
 | `hub.v` | call `Pages.gone(mac)` when the live connection of a Mac is lost |
 | `spoke.v` | the `dial` given to `relay_page` fails once the hub is gone or on stop: it is the only way its slots end |
 | all | `relay_pipe` closes the connection and the Link: never reuse them |
+| `spoke.v` | when the live connection is lost, call `Places.quit()` and start new places: the place connections have no heartbeat of their own |
+| `hub.v` | answer every `want` or close that connection; the lists travel in the message head (64 KB at most): refuse a job whose list does not fit, with its reason |
+| `hub.v` | a ready `page` connection can die while its Mac lives: a request that meets a dead one takes the next |
