@@ -89,11 +89,44 @@ pub fn link_accept(mut c net.TcpConn, key []u8) !&Link
 pub fn (mut l Link) emit(m Msg) !
 pub fn (mut l Link) next(timeout_s int) !Msg
 pub fn (mut l Link) close()
+
+// place.v: the places of one Mac. It does not know whether that Mac is the hub or a spoke.
+@[heap] pub struct Places { pub: root string  tmp string  logs string ... }     // shared by its places, under one mutex
+pub struct PlaceJob { pub: id string  seconds f64  line string }
+pub fn places_new(root string, tmp string, logs string) &Places
+pub fn (mut p Places) work(dial fn () !&Link, places int)               // starts the places and returns; each reconnects by itself
+pub fn (mut p Places) jobs() []PlaceJob                                 // the running ones, for `alive`
+pub fn (mut p Places) release(id string, att int) bool                  // true = it had not started and is given back
+pub fn (mut p Places) gap() f64                                         // median seconds between two jobs in a place, work being left
+pub fn (mut p Places) stop_jobs()                                       // stops every program; the places stay
+pub fn (mut p Places) quit()                                            // stop_jobs, then the places end
+
+// relay.v: passes bytes both ways between a local TCP connection and a Link (event `bytes`; empty data = that side has finished)
+pub fn relay_pipe(mut c net.TcpConn, mut l Link)                        // returns when both sides have finished or one is cut
+pub fn relay_candles(port int, dial fn () !&Link) !&net.TcpListener     // spoke: 127.0.0.1:port, one Link per connection
+@[heap] pub struct Pages { ... }                                        // hub: the `page` Links that spokes keep ready
+pub fn (mut p Pages) offer(mac string, l &Link)
+pub fn (mut p Pages) gone(mac string)
+pub fn (mut p Pages) serve(port int) !&net.TcpListener                  // 127.0.0.1:port -> the Mac with the fewest requests in progress; none = close at once
+pub fn relay_page(dial fn () !&Link, to string)                         // spoke: keeps 4 `page` Links ready, connects each used one to `to`
+
+// spoke.v
+pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, cfg SpokeCfg, stop chan bool)
+pub struct SpokeCfg { pub: candles_port int  pages_to string }          // candles_port 0 = no candle relay (the hub itself)
+
+// hub.v
+@[heap] pub struct Hub { ... }
+pub fn hub_start(cfg Config, key []u8, state string) !&Hub              // state = folder of the list, the durations and the logs
+pub fn (mut h Hub) run_kind(kind string, ids []string) !int             // no ids = the list of the kind; returns how many were added
+pub fn (mut h Hub) stop_work()
+pub fn (mut h Hub) view() View
+pub fn (mut h Hub) close()
 ```
 
 ## Events
 
-The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page","name":"m1","cores":8}`.
+The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page"|"user","name":"m1","cores":8,"places":8}`. A `user` connection is the command line on
+the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view` every second.
 
 | Event | On | From | Content |
 |---|---|---|---|
@@ -106,3 +139,25 @@ The first message of a connection is `hello`: body `{"use":"live"|"place"|"candl
 | `started` | place | spoke | the program runs |
 | `done` / `failed` | place | spoke | `{"seconds","results":[FileRef]}` / `{"seconds","why"}` |
 | `bytes` | candles, page | both | raw bytes, passed on as they are |
+
+## Decisions
+
+- **The hub is also a spoke**, connected to itself on 127.0.0.1 under the name `hub`, with the real folder of the app as root. For it
+  the hub sends no file list (everything is already there) and replaces `127.0.0.1:<candles_port>` by `candles_to` in the environment.
+  So there is one way of running a job, not two.
+- **Order of a job in a place:** ask (`ready`) while the current job runs, receive the next job and its files, hold it, start it the
+  moment the current one ends, and only then send the results of the finished one. Asking, sending and running are separate threads.
+- **Folder of a spoke:** `~/.spokd/work/<app folder name>`. Results stay there; the next version overwrites them.
+- **Reason of a failure:** the last line the program printed that is not empty, plus its exit code. The full log is kept.
+- **After a good job**, the hub installs the results, frees nothing (the place is already busy again) and runs `after` alone, in order.
+- **A study needs only its program.** It reads no earlier result (checked in `Backtestd/backend/src/leaderboard_save_main.v`).
+
+## Carried over from the check of phase 1
+
+| File | To fix |
+|---|---|
+| `files.v` | a read error must be an error, not the end of the file; forget the sha of deleted files |
+| `config.v` | the key file appears complete or not at all (temporary file, then link); a number too big for a port is refused; the key file must be readable by its owner only |
+| `jobs.v` | `to_release(mac)`: jobs waiting for the hub only must not stop the release of a held job to a spoke, and a hub-only job is never offered to a spoke |
+| `proc.v` | the log may be larger than 2 GB |
+| `view.v` | a test for an estimate above 99 % |
