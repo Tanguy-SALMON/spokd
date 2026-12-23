@@ -1,5 +1,6 @@
 // proc.v: run one shell program in its own process group, output to a log file.
 // Used by the spoke (a job's program) and by the hub (its own jobs). Contract: PLAN.md, "proc.v".
+// The programs never outlive this one, even after kill -9: a guard process outside it kills their groups (ProcGuard).
 // Tests: proc_test.v. Built on os.Process (use_pgroup = setpgid in the child), nothing else.
 module main
 
@@ -9,12 +10,70 @@ import time
 
 fn C.kill(pid int, sig int) int
 
+fn C.setpgid(pid i32, pgid i32) i32
+
 const proc_sig_term = 15 // polite stop, the program may clean up
 const proc_sig_kill = 9 // cannot be caught or ignored
 const proc_grace_ms = 2000 // time given to TERM before KILL (contract: 2 s)
 const proc_poll_ms = 5 // how often stop looks whether the group is empty
 const proc_tail_bytes = 4096 // last_line reads at most this many bytes of the log end
 const proc_line_max = 200 // last_line returns at most this many characters
+
+// The guard: it keeps the last complete line of its input, the groups that live now. The input ends when this program is
+// gone, however it ended; then the guard kills them. KILL at once: the results of an interrupted job are never used, and a
+// new spokd may already be starting the same jobs in the same folders.
+const proc_guard_script = 'k=; while read -r l; do k=\$l; done; for g in \$k; do kill -9 -- "-\$g"; done'
+
+// ProcGuard is the guard process and the groups it was told; one for the whole program, hence a constant.
+@[heap]
+struct ProcGuard {
+mut:
+	mu     &sync.Mutex = sync.new_mutex()
+	sh     &os.Process = unsafe { nil }
+	groups []int
+}
+
+const proc_guard = &ProcGuard{}
+
+// proc_guard_update adds a group (0 = none), forgets the empty ones and tells the guard, which is started when there is none
+// or when it was killed. Call it with 0 before any socket is opened: a child inherits the open sockets.
+fn proc_guard_update(group int) {
+	mut g := unsafe { proc_guard }
+	g.mu.lock()
+	defer { g.mu.unlock() }
+	if group > 0 {
+		g.groups << group
+	}
+	// an empty group leaves the list, so its number is never killed when the system gives it to another program
+	g.groups = g.groups.filter(C.kill(-it, 0) == 0)
+	line := g.groups.map(it.str()).join(' ') + '\n'
+	if !isnil(g.sh) {
+		if g.tell(line) {
+			return
+		}
+		g.sh.wait() // it has ended, nobody reads the pipe any more
+		g.sh.close()
+	}
+	g.sh = os.new_process('/bin/sh')
+	g.sh.set_args(['-c', proc_guard_script])
+	g.sh.use_pgroup = true // Ctrl-C and launchd end the group of spokd: the guard must outlive it
+	g.sh.use_stdio_ctl = true // its input is a pipe that no other child inherits
+	g.sh.run()
+	if g.sh.pid <= 0 {
+		g.sh.close()
+		g.sh = unsafe { nil } // never wait for or signal the number -1: that means every process
+		eprintln('proc: no guard: the programs would outlive a killed spokd')
+		return
+	}
+	// a dead guard must be an error of write, not a signal that ends this program
+	C.fcntl(g.sh.stdio_fd[0], C.F_SETNOSIGPIPE, 1)
+	g.tell(line) // killed already: the next update sees it and starts another
+}
+
+// tell writes one line to the guard; false when it is gone.
+fn (g &ProcGuard) tell(line string) bool {
+	return C.write(g.sh.stdio_fd[0], line.str, line.len) == line.len
+}
 
 // Proc is one running program. wait() and stop() may be called from different threads.
 @[heap]
@@ -57,6 +116,9 @@ pub fn proc_start(cmd string, dir string, env map[string]string, log string) !&P
 	if sp.pid <= 0 || sp.status != .running {
 		return error('proc: cannot start "${cmd}": ${sp.err}')
 	}
+	// the child does the same; here too, because the guard looks at the group at once
+	C.setpgid(sp.pid, sp.pid)
+	proc_guard_update(sp.pid)
 	mut p := &Proc{
 		proc: sp
 		pid:  sp.pid
@@ -75,6 +137,7 @@ fn (mut p Proc) reap() {
 	p.finished = true
 	p.mu.unlock()
 	p.done.close()
+	proc_guard_update(0)
 }
 
 // wait blocks until the program ends and returns its exit code (128 + signal when killed).
@@ -144,4 +207,5 @@ pub fn (mut p Proc) stop() {
 	p.mu.lock()
 	p.gone = true
 	p.mu.unlock()
+	proc_guard_update(0)
 }

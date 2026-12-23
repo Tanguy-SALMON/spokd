@@ -28,6 +28,7 @@ fn testsuite_begin() {
 		}, hub_test_key, os.getenv('HUB_TEST_ROOT'), 2, chan bool{cap: 1})
 		exit(0)
 	}
+	proc_guard_update(0) // started once for the whole program: its pipe must not look like a leak of the first test
 }
 
 // HtSpoke is a spoke running in this program.
@@ -155,11 +156,11 @@ fn ht_threads() int {
 	return os.exec(['/bin/ps', '-M', '-p', os.getpid().str()]).output.split_into_lines().len - 1
 }
 
-// ht_children lists the living children of this program.
+// ht_children lists the living children of this program, without its guard (proc.v), which stays as long as the program.
 fn ht_children() string {
 	out := os.exec(['/bin/ps', '-Ao', 'ppid=,pid=,stat=,command=']).output
 	return out.split_into_lines().filter(it.fields()[0].int() == os.getpid()
-		&& !it.contains('/bin/ps')).join('; ')
+		&& it.fields()[1].int() != proc_guard.sh.pid && !it.contains('/bin/ps')).join('; ')
 }
 
 // until waits for the counts of the hub.

@@ -88,6 +88,7 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		places: places
 	}
 	mut awake := spoke_keep_awake() // before any socket is opened: a child inherits the open sockets
+	proc_guard_update(0) // same reason
 	os.rmdir_all(s.tmp) or {} // left by a crash; absent is the normal case
 	mut stopped := false
 	for !stopped {

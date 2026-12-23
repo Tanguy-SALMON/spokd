@@ -236,12 +236,25 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 	ended.sort()
 	assert ended.len == 12 && r.tally('start').len == 9 + 8, 'a job was done twice: ${ended}'
 
-	// 7. the end, while every place works: both programs leave on a signal, and their programs with them
+	// 7. a spoke killed with -9 while it works leaves no program behind, and the next one works alone in its folder
 	os.rm(r.dir + '/gate')!
 	assert r.cmd(0, 'run', 'jobs', 'k1', 'k2', 'k3', 'k4', 'k5').contains('5 added')
 	r.until('every place works again', fn [r] () bool {
 		return r.tally('start').filter(it[0] == `k`).len == 5
 	})
+	assert r.left().count('/logs/m1/') == 3
+	spoke.signal_kill()
+	spoke.wait()
+	r.until('the programs of the killed spoke are gone', fn [r] () bool {
+		return !r.left().contains('/logs/m1/')
+	})
+	spoke = r.start('spoke3.log', 'spoke', '--hub', '127.0.0.1:${r.ports[0]}', '--name', 'm1', '--places', '3')!
+	r.until('the new spoke has the 3 jobs', fn [r] () bool {
+		return r.tally('start').filter(it[0] == `k`).len == 8
+	})
+	assert r.left().count('/logs/m1/') == 3
+
+	// 8. the end, while every place works: both programs leave on a signal, and their programs with them
 	t0 := time.sys_mono_now()
 	hub.signal_term()
 	hub.wait()

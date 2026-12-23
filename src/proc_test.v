@@ -4,6 +4,24 @@ module main
 import os
 import time
 
+// testsuite_begin: started again by a test with PROC_TEST_KID, this program starts three programs and waits to be killed.
+// The first has a child and both ignore TERM; the second has already ended; the third starts after the guard was killed.
+fn testsuite_begin() {
+	d := os.getenv('PROC_TEST_KID')
+	if d == '' {
+		return
+	}
+	log := os.join_path(d, 'log')
+	pidf := os.join_path(d, 'pids')
+	proc_start('trap "" TERM; sleep 63 & echo \$\$ \$! >> ${pidf}; wait', d, {}, log) or { panic(err) }
+	mut short := proc_start('exit 0', d, {}, log) or { panic(err) }
+	short.wait()
+	os.system_args(['pkill', '-9', '-P', os.getpid().str(), '-f', 'read -r'])
+	proc_start('sleep 64 & echo \$\$ \$! >> ${pidf}; wait', d, {}, log) or { panic(err) }
+	time.sleep(60 * time.second)
+	exit(0)
+}
+
 // proc_tmp makes an empty folder for one test; the caller removes it.
 fn proc_tmp(name string) string {
 	d := os.join_path(os.temp_dir(), 'spokd-proc-test-${name}-${os.getpid()}')
@@ -197,4 +215,38 @@ fn test_last_line_of_a_log_over_2_gb() {
 	line := p.last_line()
 	assert line == 'the-end-line', 'last_line: "${line}"'
 	assert os.file_size(log) > u64(4) * 1024 * 1024 * 1024
+}
+
+// test_programs_die_with_a_killed_spokd: nothing can clean up after kill -9, so the guard outside this program must do it.
+fn test_programs_die_with_a_killed_spokd() {
+	d := proc_tmp('kid')
+	defer { os.rmdir_all(d) or {} }
+	mut env := os.environ()
+	env['PROC_TEST_KID'] = d
+	mut kid := os.new_process(os.executable())
+	kid.set_environment(env)
+	kid.run()
+	mut pids := []int{}
+	for _ in 0 .. 1000 {
+		pids = (os.read_file(os.join_path(d, 'pids')) or { '' }).fields().map(it.int())
+		if pids.len >= 4 {
+			break
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	alive := pids.filter(proc_alive(it))
+	kid.signal_kill()
+	kid.wait()
+	t0 := time.now()
+	mut left := pids.clone()
+	for left.len > 0 && time.since(t0) < 2 * time.second {
+		time.sleep(10 * time.millisecond)
+		left = left.filter(proc_alive(it))
+	}
+	println('killed: ${pids.len} processes gone in ${time.since(t0).milliseconds()} ms')
+	for pid in left {
+		C.kill(pid, proc_sig_kill)
+	}
+	assert pids.len == 4 && alive == pids, 'started ${pids}, alive before the kill ${alive}'
+	assert left.len == 0, 'still running after the kill: ${left}'
 }
