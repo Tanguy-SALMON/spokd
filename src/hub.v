@@ -978,9 +978,15 @@ fn (h &Hub) waits(own bool) bool {
 	return h.jobs.all.any(it.state == .waiting && (own || !it.hub_only))
 }
 
-// better tells whether a place that runs nothing can take a waiting job instead of `s`, which has one already.
+// better tells whether another place should take the waiting job instead of `s`: one that runs nothing when `s` has a job
+// already, or a free place of a spoke when `s` is a place of the hub (the spokes take the load first, even of a small run).
+// A lost or closed spoke has no ready place, so the hub never leaves a job to it; nor a hub-only job, which waits for the hub.
 fn (h &Hub) better(s &HubPlace) bool {
-	return s.busy() && h.places.any(it.ready && !it.closed && !it.busy() && h.waits(it.own))
+	if s.busy() {
+		return h.places.any(it.ready && !it.closed && !it.busy() && h.waits(it.own))
+	}
+	return s.own && h.waits(false) && !h.jobs.all.any(it.state == .waiting && it.hub_only)
+		&& h.places.any(!it.own && it.ready && !it.closed && !it.busy())
 }
 
 // wake makes every ready place look for a job. A place with a full queue looks anyway, once it has served it.

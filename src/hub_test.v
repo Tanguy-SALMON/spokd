@@ -750,6 +750,38 @@ fn test_hub_a_held_job_moves_to_a_place_that_is_free() {
 	}
 }
 
+// ht_shares counts the jobs started in the tally by place: the hub (its app folder) and the spokes (their own folders).
+fn (r &HtRig) ht_shares() (int, int) {
+	tally := r.lines('tally')
+	hub := tally.filter(it.fields()[1].starts_with(r.dir + '/app')).len
+	return hub, tally.len - hub
+}
+
+fn test_hub_a_free_place_of_a_spoke_goes_before_the_hub() {
+	// 2 places on the hub, 2 on a spoke. 2 jobs: both on the spoke; 6 jobs: the spoke cannot take them all, the hub helps.
+	mut r := ht_rig('spokefirst', 2, {})!
+	r.spoke('a', 2)
+	assert r.places_ready(4)
+	r.hub.add('jobs', ['j1', 'j2'])!
+	assert r.until(10, 2, 0)
+	hub2, spoke2 := r.ht_shares()
+	assert hub2 == 0 && spoke2 == 2, 'small run: hub ${hub2}, spoke ${spoke2}'
+	assert r.places_ready(4)
+	r.hub.add('jobs', ['k1', 'k2', 'k3', 'k4', 'k5', 'k6'])!
+	assert r.until(10, 6, 0) // the counts of the view are those of the last run
+	hub8, spoke8 := r.ht_shares()
+	assert hub8 > 0 && spoke8 >= 4, 'larger run: hub ${hub8}, spoke ${spoke8}'
+	r.finish()
+	// no spoke: the hub takes everything
+	mut alone := ht_rig('hubalone', 2, {})!
+	assert alone.places_ready(2)
+	alone.hub.add('jobs', ['j1', 'j2'])!
+	assert alone.until(10, 2, 0)
+	hub, spoke := alone.ht_shares()
+	assert hub == 2 && spoke == 0
+	alone.finish()
+}
+
 fn test_hub_a_silent_mac_is_lost_after_10_s() {
 	mut r := ht_rig('mute', 0, {})!
 	mut live := r.link('live', 'x')!

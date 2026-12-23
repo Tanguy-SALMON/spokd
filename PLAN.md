@@ -152,6 +152,9 @@ the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view`
 - **Folder of a spoke:** `~/.spokd/work/<app folder name>`. Results stay there; the next version overwrites them.
 - **Reason of a failure:** the last line the program printed that is not empty, plus its exit code. The full log is kept.
 - **After a good job**, the hub installs the results, frees nothing (the place is already busy again) and runs `after` alone, in order.
+- **The spokes take the load first** (user, 2026-12-24: "even for small task I'd like the M1 to take charge of the load"): a free
+  place of the hub leaves a waiting job to a free place of a spoke (`better`, `hub.v`). It takes jobs only when no spoke place is free,
+  when a hub-only job waits, or with no spoke connected; a lost or closed spoke has no ready place, so nothing waits for it.
 - **A study needs only its program.** It reads no earlier result (checked in `Backtestd/backend/src/leaderboard_save_main.v`).
 
 ## Carried over from the check of phase 1
