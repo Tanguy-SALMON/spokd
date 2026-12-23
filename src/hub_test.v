@@ -356,7 +356,7 @@ fn test_hub_late_and_foreign_results_are_ignored() {
 	r.hub.add('jobs', ['one'])!
 	m := p.next(2)!
 	b := json2.decode[PlaceJobBody](m.body)!
-	assert b.run == 'sh bin/prog.sh one 0.1' && b.results == ['out/one'] && b.dir == ''
+	assert b.run == "rm -rf -- 'out/one' || exit\nsh bin/prog.sh one 0.1" && b.results == ['out/one'] && b.dir == ''
 	assert b.needs.map(it.path) == ['bin', 'bin/prog.sh']
 	// a file it needs is given, another one ends the connection
 	p.emit(Msg{ ev: 'want', body: '{"path":"bin/prog.sh"}' })!
@@ -538,6 +538,65 @@ fn test_hub_a_list_of_files_too_long_for_a_message_goes_to_the_hub() {
 	r.finish()
 }
 
+fn test_hub_an_old_result_of_a_spoke_does_not_come_back() {
+	// the name of the folder has a space and a quote: it is put in a shell command
+	mut r := ht_rig('old', 0, {
+		'jobs': Kind{
+			dir:     'echo "out/it\'s {id}"'
+			run:     'mkdir -p "{dir}"; echo new > "{dir}/b.txt"; [ -e ../again ] || echo old-from-spoke > "{dir}/a.txt"'
+			needs:   ['bin']
+			results: ['{dir}']
+		}
+	})!
+	r.spoke('a', 1)
+	assert r.places_ready(1)
+	r.hub.run_kind('jobs', ['k1'])!
+	assert r.until(5, 1, 0)
+	kept := "${r.dir}/app/out/it's k1/a.txt"
+	assert os.read_file(kept)! == 'old-from-spoke\n'
+	// the hub gets a newer file, and the next run on the spoke does not write that one
+	os.write_file(kept, 'newer-on-hub')!
+	os.write_file(r.dir + '/a/out/other.txt', 'of another job')!
+	os.write_file(r.dir + '/again', '')!
+	assert r.places_ready(1)
+	r.hub.run_kind('jobs', ['k1'])!
+	assert r.until(5, 1, 0)
+	assert os.read_file(kept)! == 'newer-on-hub'
+	assert os.ls("${r.dir}/a/out/it's k1")! == ['b.txt']
+	assert os.exists(r.dir + '/a/out/other.txt') && os.exists(r.dir + '/a/bin/prog.sh')
+	r.finish()
+}
+
+fn test_hub_results_that_a_spoke_cannot_empty_are_made_on_the_hub() {
+	refs := [FileRef{ path: 'bin' }, FileRef{ path: 'bin/prog.sh' }]
+	for path in ['', '.', './', '/', '/tmp/x', '..', 'out/../../x', 'bin', 'bin/prog.sh', './bin/'] {
+		if run := hub_fresh_run('true', ['out', path], refs) {
+			assert false, '"${path}" would be removed: ${run}'
+		}
+	}
+	assert hub_fresh_run('true', [], refs)! == 'true'
+	assert hub_fresh_run('true', ['binary', 'out/bin'], refs)! == "rm -rf -- 'binary' 'out/bin' || exit\ntrue"
+	mut r := ht_rig('inside', 1, {
+		'jobs': Kind{
+			run:     'sleep 0.2; pwd > bin/{id}.txt'
+			needs:   ['bin/prog.sh']
+			results: ['bin']
+		}
+	})!
+	r.spoke('a', 1)
+	assert r.places_ready(2)
+	r.hub.run_kind('jobs', ['i1', 'i2', 'i3'])!
+	assert r.until(20, 3, 0)
+	for id in ['i1', 'i2', 'i3'] {
+		assert r.lines('app/bin/${id}.txt') == [r.dir + '/app'], id
+	}
+	r.hub.mu.lock()
+	why := r.hub.jobs.all.map(it.why).filter(it != '')
+	r.hub.mu.unlock()
+	assert why.len > 0 && why[0] == 'results: "bin" holds bin/prog.sh, which the job needs'
+	r.finish()
+}
+
 fn test_hub_a_spoke_killed_in_the_middle_loses_nothing() {
 	mut r := ht_rig('kill', 1, {})!
 	mut kid := os.new_process(os.executable())
@@ -549,9 +608,13 @@ fn test_hub_a_spoke_killed_in_the_middle_loses_nothing() {
 	assert r.places_ready(3)
 	ids := []string{len: 12, init: 'k${index}'}
 	r.hub.run_kind('jobs', ids)!
-	assert ht_wait(10, fn [r] () bool {
-		return r.lines('tally').filter(it.ends_with('/kid')).len >= 3
+	mut h := r.hub
+	assert ht_wait(10, fn [r, mut h] () bool {
+		return r.lines('tally').filter(it.ends_with('/kid')).len >= 3 && h.view().done > 0
 	})
+	h.mu.lock()
+	installed := h.jobs.all.filter(it.state == .done).map(it.id)
+	h.mu.unlock()
 	kid.signal_kill()
 	kid.wait()
 	assert r.until(30, 12, 0)
@@ -562,8 +625,10 @@ fn test_hub_a_spoke_killed_in_the_middle_loses_nothing() {
 		times[id]++
 	}
 	again := ids.filter(times[it] > 1)
-	println('interrupted and done again: ${again}')
-	assert again.len <= 2 // only what its two places were running
+	println('installed before the kill: ${installed}; interrupted and done again: ${again}')
+	// not a number of jobs: besides the two it runs, a spoke can die with finished ones that the hub has not installed yet
+	assert again.all(it !in installed), 'an installed job was done again'
+	assert ids.all(times[it] in [1, 2]), 'one kill, so each job starts twice at most: ${times}'
 	assert r.hub.view().macs.filter(it.name == 'kid')[0].away_since != ''
 	r.finish()
 }
@@ -586,9 +651,16 @@ fn test_hub_closed_in_the_middle_goes_on_after_a_restart() {
 	assert r.until(60, 40, 0)
 	ids := []string{len: 40, init: 'j${index + 1}'}
 	r.check_results(ids)
-	extra := r.lines('tally').len - 40
-	println('closed after ${before} jobs; ${extra} were interrupted and done again')
-	assert extra <= 4
+	mut times := map[string]int{}
+	for line in r.lines('tally') {
+		times[line.fields()[0]]++
+	}
+	again := ids.filter(times[it] > 1)
+	println('closed after ${before} jobs; ${again.len} were interrupted and done again')
+	// as after a kill: what was installed is never done again, the rest starts twice at most
+	installed := saved.all.filter(it.state == .done).map(it.id)
+	assert again.all(it !in installed), 'an installed job was done again'
+	assert ids.all(times[it] in [1, 2]), 'one restart, so each job starts twice at most: ${times}'
 	assert ht_wait(10, fn [r, ids] () bool {
 		done := r.lines('app/after.log').filter(it.starts_with('-')).map(it[1..])
 		return ids.all(it in done)

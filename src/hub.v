@@ -1043,17 +1043,19 @@ fn (mut h Hub) job_msg(mut g HubGive, s &HubPlace) !Msg {
 			env[name] = env[name].replace('127.0.0.1:${h.cfg.candles_port}', h.cfg.candles_to)
 		}
 	}
+	mut run := config_fill(k.run, id, dir)
 	if !s.own {
 		g.needs = h.needs_of(k.needs.map(config_fill(it, id, dir))) or {
 			return error('needs: ${err.msg()}')
 		}
+		run = hub_fresh_run(run, g.results, g.needs)!
 	}
 	m := Msg{
 		ev:   'job'
 		job:  id
 		att:  g.job.att
 		body: json2.encode(PlaceJobBody{
-			run:     config_fill(k.run, id, dir)
+			run:     run
 			env:     env
 			needs:   g.needs
 			results: g.results
@@ -1061,6 +1063,28 @@ fn (mut h Hub) job_msg(mut g HubGive, s &HubPlace) !Msg {
 	}
 	frame_payload(m) or { return error('the list of ${g.needs.len} needed files does not fit in a message') }
 	return m
+}
+
+// hub_fresh_run puts before the command of a job, on a spoke, the removal of its old results: a file of an earlier run that
+// this one does not write would be listed as a result, and replace a newer one on the hub. Only on a spoke: the folder of the
+// hub is the real one. An error when that would remove more than results; the hub then does the job (finish).
+fn hub_fresh_run(run string, results []string, needs []FileRef) !string {
+	for r in results {
+		// '.' and './' are the whole folder; files_bad_name refuses absolute paths and '..'
+		if r.split('/').all(it in ['', '.']) || files_bad_name(r) {
+			return error('results: "${r}" is not a path inside the app')
+		}
+		for f in needs {
+			if hub_under(f.path, [r]) {
+				return error('results: "${r}" holds ${f.path}, which the job needs')
+			}
+		}
+	}
+	if results.len == 0 {
+		return run
+	}
+	// `exit` without a number keeps the one of rm. The command follows on its own line, unchanged.
+	return 'rm -rf -- ${results.map(os.quoted_path(it)).join(' ')} || exit\n${run}'
 }
 
 // send_file answers a `want` in pieces of 1 MB; only a file that a job of this place needs is given.
