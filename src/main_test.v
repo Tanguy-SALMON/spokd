@@ -1,0 +1,306 @@
+// main_test.v: the commands of main.v, from start to end, as real programs: one hub, one spoke, and the command line.
+// The program is built from a copy of src/ in a temporary folder, by tools/build.sh. In that copy only, the ports that the spoke takes
+// from config.v are free ones (the real ones belong to the real apps), and the look for the nightly job sees nothing.
+// HOME is a temporary folder: ~/.spokd of the user is never touched. At the end no program and no folder is left.
+module main
+
+import net
+import os
+import time
+
+// Time allowed to each step: the Mac may be very busy.
+const main_test_s = 60
+
+// One job: one line in the tally when it starts and one when it ends, then a result. j1 to j4 end at once, the others when the
+// file `gate` exists: so the test stops the work at a known place, however slow the Mac is.
+const main_test_prog = 'echo "start \$1 \$(pwd)" >> "\$TALLY"
+echo working on \$1
+case \$1 in j[1-4]) ;; *) while [ ! -e "\$GATE" ]; do sleep 0.05; done;; esac
+mkdir -p out/\$1
+echo "result of \$1" > out/\$1/r.txt
+echo "end \$1" >> "\$TALLY"
+'
+
+// MtRig is the temporary folder: src/, tools/ and bin/spokd (the program), app/ (the fake app), home/ and one log per program.
+struct MtRig {
+	dir string
+mut:
+	ports []int // hub, find, candles, pages, and one where nothing listens
+}
+
+// mt_ports asks the system for n free ports.
+fn mt_ports(n int) ![]int {
+	mut open := []&net.TcpListener{}
+	mut ports := []int{}
+	for _ in 0 .. n {
+		mut l := net.listen_tcp(.ip, '127.0.0.1:0')!
+		ports << l.addr()!.port()!
+		open << l
+	}
+	for mut l in open {
+		l.close()!
+	}
+	return ports
+}
+
+// mt_swap replaces one text of a source file of the copy; it must be there.
+fn mt_swap(file string, from string, to string) ! {
+	text := os.read_file(file)!
+	if !text.contains(from) {
+		return error('${file} no longer holds: ${from}')
+	}
+	os.write_file(file, text.replace(from, to))!
+}
+
+// mt_dir is the temporary folder of this run.
+fn mt_dir() string {
+	return os.join_path(os.real_path(os.temp_dir()), 'spokd-main-${os.getpid()}')
+}
+
+// mt_rig copies the source, builds the program and writes the fake app.
+fn mt_rig() !MtRig {
+	root := os.dir(os.dir(os.real_path(@FILE)))
+	dir := mt_dir()
+	os.rmdir_all(dir) or {}
+	for d in ['src', 'tools', 'home', 'app/bin'] {
+		os.mkdir_all(os.join_path(dir, d))!
+	}
+	for f in os.ls(root + '/src')!.filter(it.ends_with('.v') && !it.ends_with('_test.v')) {
+		os.cp('${root}/src/${f}', '${dir}/src/${f}')!
+	}
+	os.cp(root + '/tools/build.sh', dir + '/tools/build.sh')!
+	os.cp(root + '/v.mod', dir + '/v.mod')!
+	p := mt_ports(5)!
+	mt_swap(dir + '/src/config.v', 'find_port = 8141', 'find_port = ${p[1]}')!
+	mt_swap(dir + '/src/config.v', 'candles_port = 18121', 'candles_port = ${p[2]}')!
+	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[4]}'")!
+	mt_swap(dir + '/src/hub.v', "'/bin/ps', '-axo', 'command='", "'/usr/bin/true'")!
+	built := os.exec([dir + '/tools/build.sh'])
+	if built.exit_code != 0 {
+		return error('the program does not build: ${built.output}')
+	}
+	os.write_file(dir + '/app/bin/prog.sh', main_test_prog)!
+	os.write_file(dir + '/app/spokd.json', '{
+		"hub_port": ${p[0]}, "find_port": ${p[1]}, "candles_port": ${p[2]}, "pages_port": ${p[3]},
+		"candles_to": "127.0.0.1:${p[4]}", "pages_to": "127.0.0.1:${p[4]}", "places": {"hub": 2},
+		"kinds": {"jobs": {"list": "for i in \$(seq 1 12); do [ -e out/j\$i/r.txt ] || echo j\$i; done", "run": "sh bin/prog.sh {id}", "env": {"TALLY": "${dir}/tally", "GATE": "${dir}/gate"},
+			"needs": ["bin"], "results": ["out/{id}"]}}}')!
+	return MtRig{
+		dir:   dir
+		ports: p
+	}
+}
+
+// start starts the program with args, in the folder of the app; what it prints goes to <log>.
+fn (mut r MtRig) start(log string, args ...string) !&os.Process {
+	return r.start_with(log, r.dir + '/bin/spokd', ...args)
+}
+
+// start_with is start for any program.
+fn (mut r MtRig) start_with(log string, prog string, args ...string) !&os.Process {
+	mut p := os.new_process('/bin/sh')
+	p.set_args(['-c', 'exec "\$0" "\$@" >>"\$LOG" 2>&1 </dev/null', prog, ...args])
+	mut env := os.environ()
+	env['HOME'] = r.dir + '/home'
+	env['LOG'] = '${r.dir}/${log}'
+	p.set_environment(env)
+	p.set_work_folder(r.dir + '/app')
+	p.run()
+	return p
+}
+
+// cmd runs the program to its end and returns what it printed; code is the exit code expected.
+fn (r &MtRig) cmd(code int, args ...string) string {
+	out := os.exec(['/usr/bin/env', 'HOME=${r.dir}/home', '${r.dir}/bin/spokd', ...args])
+	assert out.exit_code == code, '${args}: ${out.output}'
+	return out.output.trim_space()
+}
+
+// left lists the programs that still run from the folder of this test.
+fn (r &MtRig) left() string {
+	return os.exec(['/bin/ps', '-axo', 'pid=,command=']).output.split_into_lines().filter(it.contains(r.dir)).join('\n')
+}
+
+// testsuite_end stops what still runs and removes the folder, also after a failed assert (which skips the defers of the test).
+fn testsuite_end() {
+	r := MtRig{
+		dir: mt_dir()
+	}
+	for line in r.left().split_into_lines() {
+		pid := line.fields()[0].int()
+		if pid > 1 {
+			C.kill(pid, 9)
+		}
+	}
+	os.rmdir_all(r.dir) or {}
+}
+
+// until polls f; when it stays false the logs are printed and the test fails.
+fn (r &MtRig) until(what string, f fn () bool) {
+	end := time.sys_mono_now() + u64(main_test_s * time.second)
+	for !f() {
+		if time.sys_mono_now() > end {
+			for l in ['hub.log', 'spoke.log', 'tally'] {
+				println('--- ${l}\n' + (os.read_file('${r.dir}/${l}') or { 'none' }))
+			}
+			assert false, 'not in ${main_test_s} s: ${what}'
+			return
+		}
+		time.sleep(50 * time.millisecond)
+	}
+}
+
+// says waits for a text in the log of a program.
+fn (r &MtRig) says(log string, text string) {
+	r.until('${log}: ${text}', fn [r, log, text] () bool {
+		return (os.read_file('${r.dir}/${log}') or { '' }).contains(text)
+	})
+}
+
+// tally returns the ids of the lines that begin with word.
+fn (r &MtRig) tally(word string) []string {
+	return (os.read_file(r.dir + '/tally') or { '' }).split_into_lines().filter(it.starts_with(word + ' ')).map(it.fields()[1])
+}
+
+// redraws: on a terminal (the one that `script` makes) the status is drawn again every second.
+fn (mut r MtRig) redraws() {
+	mut p := r.start_with('tty.log', '/usr/bin/script', '-q', '/dev/null', r.dir + '/bin/spokd', 'status') or { panic(err) }
+	r.until('three drawings', fn [r] () bool {
+		return (os.read_file(r.dir + '/tty.log') or { '' }).count('\x1b[H\x1b[J') >= 3
+	})
+	p.signal_term()
+	p.wait()
+}
+
+fn test_main_hub_spoke_run_status_stop_and_run_again() {
+	mut r := mt_rig()!
+	// 1. nothing runs yet
+	for args in [['run', 'jobs'], ['status'], ['stop']] {
+		out := r.cmd(1, ...args)
+		assert out.contains('no hub') && out.contains('spokd hub'), out
+	}
+	assert r.cmd(1, 'spoke').contains('spokd join')
+
+	// 2. the hub, then a spoke that is given its address
+	mut hub := r.start('hub.log', 'hub')!
+	r.says('hub.log', 'hub connected')
+	mut spoke := r.start('spoke.log', 'spoke', '--hub', '127.0.0.1:${r.ports[0]}', '--name', 'm1', '--places', '3')!
+	r.says('hub.log', 'm1 connected, 3 places')
+	assert r.cmd(1, 'hub', '--config', r.dir + '/app/spokd.json').contains('already runs')
+
+	// 3. run, status, and the errors of the hub
+	assert r.cmd(1, 'run', 'nothing').contains('unknown kind "nothing"')
+	out := r.cmd(0, 'run', 'jobs')
+	assert out.contains('12 added'), out
+	r.until('4 jobs are done and every place works', fn [r] () bool {
+		v := r.cmd(0, 'status')
+		return v.starts_with('jobs   4 done   0 failed   8 left') && v.count('working on') == 5
+	})
+	status := r.cmd(0, 'status')
+	println(status)
+	lines := status.split_into_lines()
+	assert lines.any(it.starts_with('hub   2 jobs')) && lines.any(it.starts_with('m1    3 jobs')), status
+	assert !status.contains('\x1b'), 'one plain snapshot when it is not a terminal'
+	where := (os.read_file(r.dir + '/tally') or { '' })
+	assert where.contains(r.dir + '/app\n') && where.contains(r.dir + '/home/.spokd/work\n')
+	r.redraws()
+
+	// 4. stop in the middle: the programs end, nothing starts any more
+	out2 := r.cmd(0, 'stop')
+	assert out2.contains('stopped, 8 left'), out2
+	r.until('no job runs', fn [r] () bool {
+		return !r.left().contains('prog.sh')
+	})
+	os.write_file(r.dir + '/gate', '')! // from here on every job ends at once
+	time.sleep(500 * time.millisecond)
+	assert r.tally('end').len == 4 && r.tally('start').len == 9, 'work went on after stop'
+
+	// 5. the spoke ends on a signal and comes back without an address: it hears the hub
+	spoke.signal_term()
+	spoke.wait()
+	assert spoke.code == 0
+	r.says('hub.log', 'm1 lost')
+	spoke = r.start('spoke2.log', 'spoke', '--name', 'm1', '--places', '3')!
+	r.says('spoke2.log', 'connected to ')
+
+	// 6. run again: only what was left
+	again := r.cmd(0, 'run', 'jobs')
+	assert again.contains('0 added, 8 left'), again
+	r.until('all is done', fn [r] () bool {
+		return r.cmd(0, 'status').split_into_lines()[0].contains('12 done   0 failed   0 left')
+	})
+	for i in 1 .. 13 {
+		assert os.read_file('${r.dir}/app/out/j${i}/r.txt')! == 'result of j${i}\n'
+	}
+	mut ended := r.tally('end')
+	ended.sort()
+	assert ended.len == 12 && r.tally('start').len == 9 + 8, 'a job was done twice: ${ended}'
+
+	// 7. the end, while every place works: both programs leave on a signal, and their programs with them
+	os.rm(r.dir + '/gate')!
+	assert r.cmd(0, 'run', 'jobs', 'k1', 'k2', 'k3', 'k4', 'k5').contains('5 added')
+	r.until('every place works again', fn [r] () bool {
+		return r.tally('start').filter(it[0] == `k`).len == 5
+	})
+	t0 := time.sys_mono_now()
+	hub.signal_term()
+	hub.wait()
+	spoke.signal_term()
+	spoke.wait()
+	println('hub and spoke closed in ${f64(time.sys_mono_now() - t0) / 1e9:.2f} s')
+	assert hub.code == 0 && spoke.code == 0
+	assert r.left() == ''
+	assert r.cmd(1, 'status').contains('no hub')
+}
+
+fn test_main_code_goes_to_a_new_mac() {
+	home := os.home_dir()
+	dir := mt_dir() + '/join'
+	os.mkdir_all(dir)!
+	os.setenv('HOME', dir, true)
+	defer {
+		os.setenv('HOME', home, true)
+		os.rmdir_all(dir) or {}
+	}
+	code := '0123456789abcdef'.repeat(4)
+	for bad in ['', 'xyz', code[2..], code + '00', 'g' + code[1..]] {
+		main_join([bad]) or {
+			assert err.msg().contains('not a code')
+			assert bad == '' || !err.msg().contains(bad), 'the code is shown'
+			continue
+		}
+		assert false, 'accepted: ${bad}'
+	}
+	assert !os.exists(dir + '/.spokd/key')
+	main_join([' ' + code.to_upper() + '\n'])!
+	assert key_load_or_create()!.hex() == code
+	main_join([code])! // the same again is no trouble
+	main_join(['ff' + code[2..]]) or {
+		assert err.msg().contains('another code')
+		assert key_load_or_create()!.hex() == code
+		return
+	}
+	assert false, 'the key was replaced'
+}
+
+fn test_main_options_and_errors() {
+	assert main_options(['--hub', 'h:1', '--places', '3'], ['hub', 'places'])! == {
+		'hub':    'h:1'
+		'places': '3'
+	}
+	for args in [['--no', '1'], ['hub', 'x'], ['--hub']] {
+		if _ := main_options(args, ['hub']) {
+			assert false, '${args}'
+		}
+	}
+	for args in [[]string{}, ['install'], ['status', 'x'], ['run'], ['join', 'a', 'b']] {
+		if _ := main_command(args) {
+			assert false, '${args}'
+		}
+	}
+}
+
+fn test_main_screen_fits_the_terminal() {
+	assert main_screen('a\nb\nc', 3) == 'a\nb\nc'
+	assert main_screen('a\nb\nc\nd', 3) == 'a\nb\n... 2 more lines'
+}
