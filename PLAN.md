@@ -1,0 +1,108 @@
+# Spokd: build plan
+
+One task = one file + its test. A phase starts when every test of the phase before passes. What Spokd does: [SPOKD.md](SPOKD.md).
+
+| Phase | Task | File | The test that proves it |
+|---|---|---|---|
+| 1 | Signed message | `frame.v` | same message back after encode/decode; one changed byte, a replayed or a too big message is refused |
+| 1 | List of work | `jobs.v` | longest first; two Macs never get the same job; lost Mac, retry on the hub, held job released, restart |
+| 1 | Files | `files.v` | same content after a copy in pieces; a path leaving the folder is refused; a half copy installs nothing |
+| 1 | Run a program | `proc.v` | exit code, last line live, stop kills its children too |
+| 1 | Configuration | `config.v`, `Backtestd/spokd.json`, `spokd_list.sh` | the real file is read; the list equals the one of `farm.sh` |
+| 1 | Finding the hub | `beacon.v` | a listener on this Mac hears the hub in 3 s; a wrong key is ignored |
+| 1 | Status screen | `view.v` | a fixed state gives exactly the expected text |
+| 2 | Connection | `link.v` | both sides prove the key; 1000 messages in order from 4 threads; a cut is seen by the other side |
+| 3 | One place of a spoke | `place.v` | 20 short fake jobs: gap between two jobs under 0.1 s; results sent while the next job runs |
+| 3 | Candles and pages | `relay.v` | same bytes through the relay as direct; no spoke = refused at once |
+| 4 | Hub | `hub.v` | hub and 2 spokes on this Mac, 40 fake jobs: each done once; `alive` every second |
+| 4 | Spoke | `spoke.v` | hub stopped and started again: the spoke reconnects by itself |
+| 4 | Commands | `main.v` | `run`, `status`, `stop`, then `run` continues |
+| 5 | Real test with the M1 | none | same values, speed, cut, stop, pages (one tester per point) |
+| 6 | `spokd install`, pick, growth, clean up | later | as in SPOKD.md, steps 3 to 5 |
+
+## Contract between the files (frozen: change it here first)
+
+All files are `module main` in `src/`. Every name that is not in this contract starts with its file's prefix (`frame_`, `jobs_`, ...).
+
+```v
+// frame.v: bytes on the wire = u32 length | 32 bytes HMAC-SHA256 | payload. Integers are big endian.
+// The HMAC covers: direction byte, u64 counter (not sent, each side counts), payload. payload = u16 head length | head JSON | data.
+pub struct Msg { pub mut: ev string  job string  att int  body string  data []u8 }   // body: JSON text of the event
+pub fn frame_encode(key []u8, dir u8, n u64, m Msg) ![]u8
+pub fn frame_decode(key []u8, dir u8, n u64, mac []u8, payload []u8) !Msg
+pub fn frame_hmac(key []u8, data []u8) []u8        // CommonCrypto
+pub fn frame_equal(a []u8, b []u8) bool            // constant time
+pub const frame_max = 8 * 1024 * 1024              // files travel in pieces of 1 MB
+
+// jobs.v: pure logic, no network, no clock (now = seconds, given by the caller); the hub calls it under one mutex.
+pub enum JobState { waiting  held  running  done  failed }
+pub struct Job { pub mut: id string  kind string  state JobState  mac string  att int  since f64  why string  hub_only bool  usual f64 }
+pub struct Jobs { pub mut: all []Job  usual map[string]f64 }
+pub fn (mut j Jobs) add(kind string, ids []string)                       // an id already waiting, held or running is not added twice
+pub fn (mut j Jobs) take(mac string, is_hub bool, now f64) ?Job          // the longest waiting job -> held; att + 1
+pub fn (mut j Jobs) started(id string, att int, now f64) bool            // held -> running; false when the attempt is not current
+pub fn (mut j Jobs) finished(id string, att int, ok bool, why string, seconds f64, is_hub bool) bool  // false = late result, ignore it
+pub fn (mut j Jobs) released(id string, att int)                         // held -> waiting
+pub fn (j &Jobs) to_release(mac string) ?Job                             // nothing waits and `mac` has room: a job held by another Mac
+pub fn (mut j Jobs) lost(mac string)                                     // held and running of this Mac -> waiting
+pub fn (j &Jobs) save(path string) !
+pub fn jobs_load(path string) !Jobs                                      // held and running -> waiting
+
+// files.v
+pub struct FileRef { pub: path string  sha string  size i64  mode int }  // path relative to a root
+pub fn files_list(root string, paths []string) ![]FileRef               // files and folders; sha kept in a cache (path, size, mtime)
+pub fn files_missing(root string, want []FileRef) []FileRef
+pub fn files_safe(root string, path string) !string                     // absolute path inside root, or an error ('..', absolute, symlink out)
+pub fn files_piece(root string, path string, offset i64, max int) ![]u8
+pub fn files_receive(tmp string, f FileRef, offset i64, data []u8) !    // writes one piece under tmp
+pub fn files_install(tmp string, root string, refs []FileRef) !         // checks every sha first, then renames one by one
+
+// proc.v
+pub struct Proc { ... }
+pub fn proc_start(cmd string, dir string, env map[string]string, log string) !&Proc   // own process group, output to the log file
+pub fn (mut p Proc) wait() int                                          // exit code; 128 + signal when killed
+pub fn (p &Proc) last_line() string                                     // last non-empty line printed so far, at most 200 characters
+pub fn (mut p Proc) stop()                                              // TERM to the group, KILL after 2 s
+
+// config.v
+pub struct Kind { pub: list string  build string  dir string  run string  env map[string]string  needs []string  results []string  after string }
+pub struct Config { pub: root string  hub_port int  find_port int  candles_port int  candles_to string  pages_port int  pages_to string  places map[string]int  kinds map[string]Kind }
+pub fn config_load(path string) !Config
+pub fn config_fill(text string, id string, dir string) string          // {id} {dir}
+pub fn key_load_or_create() ![]u8                                      // ~/.spokd/key, 32 random bytes, folder 700, file 600
+
+// beacon.v: UDP. Text: "spokd1 <hub port> <unix time> <hex HMAC of the text before>"
+pub fn beacon_send(key []u8, hub_port int, find_port int, stop chan bool)             // every 2 s, to 255.255.255.255 and 127.0.0.1
+pub fn beacon_find(key []u8, find_port int, wait_s int) !string                       // "ip:port" of the hub
+
+// view.v
+pub struct ViewJob { pub: id string  seconds f64  usual f64  line string }
+pub struct ViewMac { pub: name string  places int  load f64  cores int  mem_free_mb int  gap_s f64  away_since string  jobs []ViewJob }
+pub struct ViewFail { pub: id string  mac string  why string }
+pub struct View { pub: kind string  done int  failed int  left int  macs []ViewMac  fails []ViewFail }
+pub fn view_text(v View, width int) string
+
+// link.v
+pub struct Link { ... }                                                 // one TCP connection; emit from any thread, next from one
+pub fn link_dial(addr string, key []u8) !&Link
+pub fn link_accept(mut c net.TcpConn, key []u8) !&Link
+pub fn (mut l Link) emit(m Msg) !
+pub fn (mut l Link) next(timeout_s int) !Msg
+pub fn (mut l Link) close()
+```
+
+## Events
+
+The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page","name":"m1","cores":8}`.
+
+| Event | On | From | Content |
+|---|---|---|---|
+| `alive` | live | both, every 1 s | spoke: `{"load","mem_free_mb","jobs":[{"id","seconds","line"}],"gap_s"}` |
+| `release` / `released` / `kept` | live | hub / spoke / spoke | give back a held job; the spoke decides, it alone knows whether it started |
+| `stop` | live | hub | stop every job |
+| `ready` | place | spoke | "I have room for one more" |
+| `job` | place | hub | `{"run","dir","env","needs":[FileRef],"results":[..]}` |
+| `want`, `piece` | place | receiver / sender | a missing file, in pieces of 1 MB |
+| `started` | place | spoke | the program runs |
+| `done` / `failed` | place | spoke | `{"seconds","results":[FileRef]}` / `{"seconds","why"}` |
+| `bytes` | candles, page | both | raw bytes, passed on as they are |
