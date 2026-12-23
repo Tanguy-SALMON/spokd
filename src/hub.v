@@ -1,0 +1,1435 @@
+// hub.v: the main Mac (PLAN.md, "hub.v"; SPOKD.md sections 2 and 3). It keeps the list of work (jobs.v), gives a job to every
+// place that says `ready`, installs the results, and shows what every Mac does.
+// Threads: two accept loops (the network, and a private port for the hub's own spoke), one thread per Link that reads it, one
+// more per place that gives (so a slow Mac never delays another one, and reading never waits for sending), one for `after`,
+// and one beat per second (save, look again for a job to move).
+// The hub is also a spoke, named `hub`, in this same program. It connects to the private port with a key made at each
+// start: nobody else can be `hub`, so a Mac of the network that takes that name is refused.
+// One mutex, `mu`, guards the list and all the records; it is never held during a network, disk or program wait.
+// Who gets a job: every ready place is woken when there may be one. A place that already runs a job leaves it to a place
+// that runs none. When nothing waits, a job held behind a running one is taken back for a place that runs none.
+// Files of `state`: jobs.json (the list and the durations), memo.json (stopped or not, the `after` still to run), logs/, tmp/.
+// Tests: src/hub_test.v.
+module main
+
+import crypto.rand
+import net
+import os
+import runtime
+import sync
+import time
+import x.json2
+
+// Time between two beats: the list is saved at most that often, and a job that could not be moved is asked for again.
+const hub_beat_s = 1
+
+// Nothing heard on a live connection for this long = the Mac is lost (SPOKD.md section 2).
+const hub_silence_s = 10
+
+// An `alive` is due this long after the last one. A little under 1 s: the thread wakes with each `alive` of the spoke, about
+// every second, and one that comes a moment early must not skip a turn.
+const hub_alive_s = 0.9
+
+// Time given to the first message of a connection, `hello`.
+const hub_hello_s = 5
+
+// How often an accept loop looks whether the hub is closing.
+const hub_accept_ms = 500
+
+// A new Mac opens its connections almost together: a place may be heard before the live connection. It waits this long.
+const hub_live_wait_ms = 1000
+
+// The list of needed files is read again when it is older: the program may have been built again during a run.
+const hub_needs_s = 1.0
+
+// Messages waiting for the giving thread of a place: more than the files one job can ask for (a list is 64 KB at most).
+const hub_todo_max = 1024
+
+// HubStage is where a job given to a place is. loose = the place has dropped it without starting it (released, or it
+// cannot start): the message that says which one is on its way. over = the program has ended, its results are coming.
+enum HubStage {
+	held
+	loose
+	running
+	over
+}
+
+// HubGive is one attempt of one job, given to one place.
+@[heap]
+struct HubGive {
+	key string // id|attempt
+	mac string
+	job Job
+mut:
+	stage   HubStage
+	asked   f64 // time of the `release` sent for it, 0 = none
+	results []string
+	after   string
+	needs   []FileRef
+	seconds f64
+	refs    []FileRef          // the files of the results on the spoke
+	missing []FileRef          // the ones that differ here
+	open    map[string]FileRef // the ones still to receive, by path
+	got     map[string]i64     // bytes received of each
+}
+
+// HubPlace is the connection of one place of one Mac. results is used by its reading thread only.
+@[heap]
+struct HubPlace {
+	id   int
+	mac  string
+	own  bool // a place of the hub itself
+	tmp  string
+	todo chan Msg = chan Msg{cap: hub_todo_max} // to the giving thread: `look`, `want`; an empty event ends it
+mut:
+	link    &Link = unsafe { nil }
+	ready   bool
+	closed  bool
+	mine    map[string]&HubGive // what it has not finished, by key
+	results []&HubGive          // finished programs whose results are still to be installed, in order
+}
+
+// HubMac is one Mac that is or was connected.
+@[heap]
+struct HubMac {
+	name   string
+	cores  int
+	places int
+mut:
+	link &Link = unsafe { nil }
+	away string // since when, '' = connected
+	last SpokeAlive
+}
+
+// HubAfter is a command to run once results are installed.
+struct HubAfter {
+	id  string
+	cmd string
+}
+
+// HubMemo is what must survive a restart and is not in the list.
+struct HubMemo {
+mut:
+	paused bool // stop_work was called: no job is given until the next run_kind
+	since  f64  // start of the current run, for the counts of view
+	afters []HubAfter
+}
+
+// HubNeeds is a list of files with the time it was made.
+struct HubNeeds {
+	refs []FileRef
+	at   f64
+}
+
+// HubRun is the body of `run` on a `user` connection.
+struct HubRun {
+	kind string
+	ids  []string
+}
+
+// HubAdded is the body of the answer `ok` to `run`.
+struct HubAdded {
+	added int
+}
+
+// HubWhy is the body of `error`.
+struct HubWhy {
+	why string
+}
+
+// Hub is the main Mac. Every field after `mu` is guarded by it.
+@[heap]
+pub struct Hub {
+	cfg    Config
+	key    []u8
+	state  string
+	tick   &sync.Semaphore = sync.new_semaphore() // posted once, by close
+	afterq &sync.Semaphore = sync.new_semaphore() // one post per `after` to run, one by close
+	conns  &sync.WaitGroup = sync.new_waitgroup()
+mut:
+	port     int // the real one, when cfg.hub_port is 0
+	ps       []string         = ['/bin/ps', '-axo', 'command='] // lists the programs of this Mac; replaced in the tests
+	pages    &Pages           = &Pages{}
+	pages_ln &net.TcpListener = unsafe { nil }
+	threads  []thread
+	own_stop chan bool   = chan bool{cap: 1}
+	air_stop chan bool   = chan bool{cap: 1}
+	mu       &sync.Mutex = sync.new_mutex()
+	closing  bool
+	dirty    bool // something to save
+	busy     bool // a run_kind is being prepared
+	jobs     Jobs
+	memo     HubMemo
+	macs     map[string]&HubMac
+	places   []&HubPlace
+	links    map[int]&Link // every connection being served
+	used     []&Link       // `page` connections: their life is in relay.v, kept here to close them
+	next_id  int
+	progs    []&Proc
+	dirs     map[string]string   // results folder, by kind|id
+	needs    map[string]HubNeeds // by the paths asked
+	bad      map[string]string   // `after` that failed: id -> reason
+	said     string
+}
+
+// hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
+fn hub_now() f64 {
+	return f64(time.now().unix_milli()) / 1000
+}
+
+// hub_key names one attempt of one job.
+fn hub_key(id string, att int) string {
+	return '${id}|${att}'
+}
+
+// hub_start opens the ports, loads the list left by the last run and goes on with it, starts the hub's own places, the
+// pages and the beacon. state is a folder of the hub, on the same disk as the app. hub_port 0 = any free port;
+// pages_port or find_port 0 = no pages, no beacon.
+pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
+	os.mkdir_all(os.join_path(state, 'logs'))!
+	os.rmdir_all(os.join_path(state, 'tmp')) or {} // left by a crash; absent is the normal case
+	mut h := &Hub{
+		cfg:   cfg
+		key:   key
+		state: state
+	}
+	h.load()!
+	mut ln := hub_listen('0.0.0.0:${cfg.hub_port}')!
+	h.port = ln.addr()!.port()!
+	mut own := hub_listen('127.0.0.1:0') or {
+		ln.close() or {}
+		return err
+	}
+	if cfg.pages_port > 0 {
+		h.pages_ln = h.pages.serve(cfg.pages_port) or {
+			ln.close() or {}
+			own.close() or {}
+			return error('pages port ${cfg.pages_port}: ${err.msg()}')
+		}
+		C.fcntl(h.pages_ln.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
+	}
+	h.start_threads(mut ln, mut own)!
+	return h
+}
+
+// hub_listen opens a port that the programs of the jobs do not inherit: one that outlives the hub would keep it busy.
+fn hub_listen(addr string) !&net.TcpListener {
+	mut ln := net.listen_tcp(.ip, addr) or { return error('port ${addr}: ${err.msg()}') }
+	C.fcntl(ln.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
+	ln.set_accept_timeout(hub_accept_ms * time.millisecond)
+	return ln
+}
+
+// start_threads starts everything that lives as long as the hub.
+fn (mut h Hub) start_threads(mut ln net.TcpListener, mut own net.TcpListener) ! {
+	own_key := rand.bytes(key_size)!
+	addr := '127.0.0.1:${own.addr()!.port()!}'
+	h.threads << spawn h.accept_loop(mut ln, h.key, false)
+	h.threads << spawn h.accept_loop(mut own, own_key, true)
+	h.threads << spawn h.beat()
+	h.threads << spawn h.after_loop()
+	h.threads << spawn spoke_run(jobs_hub_name, fn [addr] () !string {
+		return addr
+	}, own_key, h.cfg.root, h.own_places(), SpokeCfg{}, h.own_stop)
+	if h.cfg.find_port > 0 {
+		h.threads << spawn beacon_send(h.key, h.port, h.cfg.find_port, h.air_stop)
+	}
+}
+
+// own_places is how many jobs this Mac runs at once; one per core when the configuration does not say.
+fn (h &Hub) own_places() int {
+	return h.cfg.places[jobs_hub_name] or { runtime.nr_cpus() }
+}
+
+// close stops the hub: its programs are stopped, the unfinished jobs go back on the list, and the list is saved. The next
+// hub_start continues. An `after` that was running is stopped too and runs again then.
+pub fn (mut h Hub) close() {
+	h.mu.lock()
+	if h.closing {
+		h.mu.unlock()
+		return
+	}
+	h.closing = true
+	mut links := h.links.values()
+	links << h.used
+	procs := h.progs.clone()
+	macs := h.macs.keys()
+	h.mu.unlock()
+	h.own_stop <- true
+	h.air_stop <- true
+	if !isnil(h.pages_ln) {
+		h.pages_ln.close() or {}
+	}
+	for m in macs {
+		h.pages.gone(m)
+	}
+	for mut l in links {
+		l.close()
+	}
+	place_stop_all(procs)
+	h.tick.post()
+	h.afterq.post()
+	h.threads.wait() // the accept loops end first, so nothing is added to conns below
+	h.conns.wait()
+	h.save()
+}
+
+// is_closing tells whether close was called.
+fn (mut h Hub) is_closing() bool {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.closing
+}
+
+// say prints a trouble, once as long as it stays the same.
+fn (mut h Hub) say(what string) {
+	h.mu.lock()
+	again := h.said == what
+	h.said = what
+	h.mu.unlock()
+	if !again {
+		eprintln('hub: ${what}')
+	}
+}
+
+// ---- the saved state ----
+
+// load reads what the last run left; no file is an empty list, an unreadable one is an error.
+fn (mut h Hub) load() ! {
+	list := os.join_path(h.state, 'jobs.json')
+	if os.exists(list) {
+		h.jobs = jobs_load(list) or { return error('${list}: ${err.msg()}') }
+	}
+	memo := os.join_path(h.state, 'memo.json')
+	if os.exists(memo) {
+		h.memo = json2.decode[HubMemo](os.read_file(memo)!) or { return error('${memo}: ${err.msg()}') }
+	}
+	for _ in h.memo.afters {
+		h.afterq.post()
+	}
+}
+
+// save writes the list when it has changed. Only the beat calls it, then close, so there is one writer. The memo goes first:
+// after a crash between the two an `after` may run twice, it is never forgotten.
+fn (mut h Hub) save() {
+	h.mu.lock()
+	if !h.dirty {
+		h.mu.unlock()
+		return
+	}
+	h.dirty = false
+	list := Jobs{
+		all:   h.jobs.all.clone()
+		usual: h.jobs.usual.clone()
+	}
+	mut memo := h.memo
+	memo.afters = h.memo.afters.clone()
+	h.mu.unlock()
+	hub_write(memo, list, h.state) or {
+		h.mu.lock()
+		h.dirty = true
+		h.mu.unlock()
+		h.say('cannot save the list: ${err.msg()}')
+	}
+}
+
+// hub_write writes the two files, each complete or not at all.
+fn hub_write(memo HubMemo, list Jobs, state string) ! {
+	path := os.join_path(state, 'memo.json')
+	os.write_file(path + '.tmp', json2.encode(memo))!
+	os.rename(path + '.tmp', path)!
+	list.save(os.join_path(state, 'jobs.json'))!
+}
+
+// beat runs once a second until close.
+fn (mut h Hub) beat() {
+	for !h.tick.timed_wait(hub_beat_s * i64(time.second)) {
+		h.forget_asks()
+		h.look_release()
+		h.save()
+	}
+}
+
+// ---- commands of the user ----
+
+// run_kind builds the program of a kind, lists its jobs (or takes `ids`) and puts them on the list; it also ends a stop.
+// Returns how many were added: a job already on the list is not added twice. It refuses while another program that writes
+// the same files runs on this Mac.
+pub fn (mut h Hub) run_kind(kind string, ids []string) !int {
+	k := h.cfg.kinds[kind] or {
+		return error('unknown kind "${kind}"; known: ${h.cfg.kinds.keys().join(', ')}')
+	}
+	h.mu.lock()
+	taken := h.busy
+	h.busy = true
+	h.mu.unlock()
+	if taken {
+		return error('another run is being prepared')
+	}
+	defer {
+		h.mu.lock()
+		h.busy = false
+		h.mu.unlock()
+	}
+	todo := h.prepare_run(kind, k, ids)!
+	return h.add(kind, todo)
+}
+
+// prepare_run does the slow part of run_kind, without the mutex, and returns the ids to add.
+fn (mut h Hub) prepare_run(kind string, k Kind, ids []string) ![]string {
+	list := os.exec(h.ps)
+	if list.exit_code != 0 {
+		return error('cannot list the programs of this Mac: ${list.output.trim_space()}')
+	}
+	if line := hub_foreign(list.output) {
+		return error('refused, this program writes the same files: ${line}')
+	}
+	if k.build != '' {
+		h.program('build', k.build)!
+	}
+	mut todo := ids.clone()
+	if ids.len == 0 {
+		if k.list == '' {
+			return error('kind "${kind}" has no list: give the ids')
+		}
+		todo = h.program('list', k.list)!.split_into_lines().map(it.trim_space()).filter(it != '')
+	}
+	for id in todo {
+		if !hub_id_ok(id) {
+			return error('"${id}" is not a job: letters, digits, "-", "_" and "." only')
+		}
+	}
+	if k.needs.all(!it.contains('{')) {
+		h.needs_of(k.needs) or { return error('needs: ${err.msg()}') } // a missing program is said now, not once per job
+	}
+	return todo
+}
+
+// hub_id_ok accepts the ids that are safe in a command: they are put in it as they are.
+fn hub_id_ok(id string) bool {
+	return id != '' && id[0] != `-` && id.bytes().all(it.is_alnum() || it in [`-`, `_`, `.`])
+}
+
+// hub_foreign looks in a list of commands, one per line, for `farm.sh run` or the nightly `backtestd-lbsave lb-nightly`.
+// Its `--dry-run` only lists. The name must be among the first words, so a command that only mentions it does not count.
+fn hub_foreign(list string) ?string {
+	for line in list.split_into_lines() {
+		w := line.fields()
+		for i in 0 .. int_min(3, w.len - 1) {
+			name := w[i].all_after_last('/')
+			if (name == 'farm.sh' && w[i + 1] == 'run')
+				|| (name == 'backtestd-lbsave' && w[i + 1] == 'lb-nightly' && '--dry-run' !in w) {
+				return line.trim_space()
+			}
+		}
+	}
+	return none
+}
+
+// add puts the ids on the list and wakes the places. When nothing was left, a new run begins and the counts start at 0.
+fn (mut h Hub) add(kind string, ids []string) !int {
+	h.mu.lock()
+	if h.closing {
+		h.mu.unlock()
+		return error('the hub is closing')
+	}
+	active := h.jobs.all.filter(jobs_active(it.state)).map(it.id)
+	if active.len == 0 {
+		h.memo.since = hub_now()
+		h.bad.clear()
+	}
+	mut fresh := map[string]bool{}
+	for id in ids {
+		if id !in active {
+			fresh[id] = true
+		}
+	}
+	h.jobs.add(kind, ids)
+	h.memo.paused = false
+	h.dirty = true
+	h.mu.unlock()
+	h.wake()
+	return fresh.len
+}
+
+// stop_work stops every program on every Mac. The jobs go back on the list, where they wait for the next run_kind; the
+// results that are already travelling are still installed.
+pub fn (mut h Hub) stop_work() {
+	h.mu.lock()
+	h.memo.paused = true
+	h.dirty = true
+	for mut s in h.places {
+		h.give_back(mut s, false)
+	}
+	mut lives := h.macs.values().filter(it.away == '').map(it.link)
+	h.mu.unlock()
+	for mut l in lives {
+		l.emit(Msg{ ev: 'stop' }) or {}
+	}
+}
+
+// view is what `spokd status` shows: the counts of the current run, every Mac as it was at its last `alive`, the failures.
+pub fn (mut h Hub) view() View {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	mut kinds := []string{}
+	mut fails := []ViewFail{}
+	mut done, mut left := 0, 0
+	for j in h.jobs.all {
+		if !jobs_active(j.state) && j.since < h.memo.since {
+			continue // an earlier run
+		}
+		if j.kind !in kinds {
+			kinds << j.kind
+		}
+		match j.state {
+			.done { done++ }
+			.failed { fails << ViewFail{j.id, jobs_hub_name, j.why} } // the last try is always here
+			else { left++ }
+		}
+	}
+	failed := fails.len
+	for id, why in h.bad {
+		fails << ViewFail{id, jobs_hub_name, 'after: ${why}'}
+	}
+	mut names := h.macs.keys().filter(it != jobs_hub_name)
+	names.sort()
+	if jobs_hub_name in h.macs {
+		names.prepend(jobs_hub_name)
+	}
+	mut macs := []ViewMac{}
+	for name in names {
+		m := h.macs[name] or { continue }
+		macs << h.view_mac(m)
+	}
+	return View{
+		kind:   kinds.join(', ')
+		done:   done
+		failed: failed
+		left:   left
+		macs:   macs
+		fails:  fails
+	}
+}
+
+// view_mac is one Mac for view. The mutex is held by the caller.
+fn (h &Hub) view_mac(m &HubMac) ViewMac {
+	return ViewMac{
+		name:        m.name
+		places:      m.places
+		load:        m.last.load
+		cores:       m.cores
+		mem_free_mb: m.last.mem_free_mb
+		gap_s:       m.last.gap_s
+		away_since:  m.away
+		jobs:        m.last.jobs.map(ViewJob{
+			id:      it.id
+			seconds: it.seconds
+			usual:   h.jobs.usual[it.id]
+			line:    it.line
+		})
+	}
+}
+
+// ---- programs of the hub itself: build, list, dir, after ----
+
+// program runs a command of the configuration in the folder of the app and returns what it printed. An exit code other
+// than 0 is an error with the last line, of its errors first. What it printed stays in state/logs/<name>.out and .err.
+fn (mut h Hub) program(name string, cmd string) !string {
+	out := os.join_path(h.state, 'logs', '${name}.out')
+	errs := os.join_path(h.state, 'logs', '${name}.err')
+	for f in [out, errs] {
+		os.write_file(f, '')!
+	}
+	// the path goes through the environment: nothing to quote. The newline ends a command that finishes with a comment.
+	mut p := proc_start('{ ${cmd}\n} 2>"\$SPOKD_ERR"', h.cfg.root, {
+		'SPOKD_ERR': errs
+	}, out)!
+	h.mu.lock()
+	h.progs << p
+	late := h.closing
+	h.mu.unlock()
+	if late {
+		p.stop()
+	}
+	code := p.wait()
+	h.mu.lock()
+	h.progs = h.progs.filter(it != p)
+	h.mu.unlock()
+	if code != 0 {
+		mut line := Proc{
+			log: errs
+		}.last_line()
+		if line == '' {
+			line = p.last_line()
+		}
+		return error('${name}: ${line} (exit code ${code})')
+	}
+	return os.read_file(out)!
+}
+
+// dir_of is the results folder of a job, relative to the root. The command of the configuration is asked once per job.
+fn (mut h Hub) dir_of(k Kind, job Job, place int) !string {
+	if k.dir == '' {
+		return ''
+	}
+	key := '${job.kind}|${job.id}'
+	h.mu.lock()
+	known := h.dirs[key]
+	h.mu.unlock()
+	if known != '' {
+		return known
+	}
+	dir := h.program('dir-${place}', config_fill(k.dir, job.id, ''))!.trim_space()
+	if dir == '' || dir.contains('\n') {
+		return error('dir: not one folder: "${dir}"')
+	}
+	h.mu.lock()
+	h.dirs[key] = dir
+	h.mu.unlock()
+	return dir
+}
+
+// needs_of lists the files a spoke needs, with their sha; the list is used again during a second.
+fn (mut h Hub) needs_of(paths []string) ![]FileRef {
+	key := paths.join('\n')
+	now := hub_now()
+	h.mu.lock()
+	old := h.needs[key]
+	h.mu.unlock()
+	if old.at > 0 && f64_abs(now - old.at) < hub_needs_s {
+		return old.refs
+	}
+	refs := files_list(h.cfg.root, paths)!
+	h.mu.lock()
+	// the old lists go: with {id} in the paths there is one per job
+	for k, v in h.needs.clone() {
+		if f64_abs(now - v.at) >= hub_needs_s {
+			h.needs.delete(k)
+		}
+	}
+	h.needs[key] = HubNeeds{refs, hub_now()}
+	h.mu.unlock()
+	return refs
+}
+
+// after_loop runs the `after` commands alone and in order. One leaves the list only when it has run.
+fn (mut h Hub) after_loop() {
+	for {
+		h.afterq.wait()
+		h.mu.lock()
+		if h.closing || h.memo.afters.len == 0 {
+			h.mu.unlock()
+			return
+		}
+		a := h.memo.afters[0]
+		h.mu.unlock()
+		mut why := ''
+		h.program('after', a.cmd) or { why = err.msg() }
+		h.mu.lock()
+		if h.closing && why != '' {
+			h.mu.unlock()
+			return // stopped by close: it runs again at the next start
+		}
+		h.memo.afters.delete(0)
+		h.dirty = true
+		if why != '' {
+			h.bad[a.id] = why
+		}
+		h.mu.unlock()
+	}
+}
+
+// ---- connections ----
+
+// accept_loop gives each connection to a thread of its own until close, then closes the port.
+fn (mut h Hub) accept_loop(mut ln net.TcpListener, key []u8, own bool) {
+	for !h.is_closing() {
+		mut c := ln.accept() or {
+			if !link_idle(err) {
+				h.say('cannot accept a connection: ${err.msg()}')
+				time.sleep(100 * time.millisecond) // no descriptor left: no tight loop
+			}
+			continue
+		}
+		C.fcntl(c.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
+		h.conns.add(1)
+		spawn h.serve(mut c, key, own)
+	}
+	ln.close() or {}
+}
+
+// serve is the life of one connection: the proof of the key, `hello`, then what it is for.
+fn (mut h Hub) serve(mut c net.TcpConn, key []u8, own bool) {
+	defer {
+		h.conns.done()
+	}
+	from := c.peer_ip() or { '?' }
+	mut l := link_accept(mut c, key) or {
+		h.say('connection from ${from} refused: ${err.msg()}')
+		return
+	}
+	h.mu.lock()
+	h.next_id++
+	id := h.next_id
+	h.links[id] = l
+	closing := h.closing
+	h.mu.unlock()
+	mut kept := false
+	if !closing {
+		kept = h.talk(mut l, id, own, from == '127.0.0.1') or {
+			h.say('connection from ${from}: ${err.msg()}')
+			false
+		}
+	}
+	h.mu.lock()
+	h.links.delete(id)
+	h.mu.unlock()
+	if !kept {
+		l.close()
+	}
+}
+
+// talk reads `hello` and serves the connection to its end. Returns true when the Link now belongs to the pages.
+fn (mut h Hub) talk(mut l Link, id int, own bool, local bool) !bool {
+	first := l.next(hub_hello_s)!
+	if first.ev != 'hello' {
+		return error('"${first.ev}" before hello')
+	}
+	hello := json2.decode[PlaceHello](first.body) or { return error('bad hello: ${err.msg()}') }
+	if hello.use == 'user' {
+		if !local {
+			return error('commands are accepted on the hub only')
+		}
+		h.user(mut l)
+		return false
+	}
+	if hello.name == '' || (hello.name == jobs_hub_name) != own {
+		return error('a spoke cannot be named "${hello.name}"')
+	}
+	match hello.use {
+		'live' { h.live(mut l, hello) }
+		'place' { h.place(mut l, id, hello.name, own)! }
+		'page' { return h.offer(l, hello.name) }
+		'candles' { h.candles(mut l)! }
+		else { return error('unknown use "${hello.use}"') }
+	}
+	return false
+}
+
+// candles passes the requests of a spoke to Candlesourcd.
+fn (mut h Hub) candles(mut l Link) ! {
+	mut c := net.dial_tcp(h.cfg.candles_to) or {
+		return error('candles at ${h.cfg.candles_to}: ${err.msg()}')
+	}
+	C.fcntl(c.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
+	relay_pipe(mut c, mut l)
+}
+
+// offer keeps a `page` Link ready for the pages, as long as its Mac is connected (the spoke dials again soon).
+fn (mut h Hub) offer(l &Link, mac string) bool {
+	if !h.live_soon(mac) {
+		return false
+	}
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	m := h.macs[mac] or { return false }
+	if h.closing || m.away != '' {
+		return false
+	}
+	mut used := []&Link{cap: h.used.len + 1}
+	for mut x in h.used {
+		if !x.is_dead() {
+			used << x
+		}
+	}
+	used << l
+	h.used = used
+	h.pages.offer(mac, l)
+	return true
+}
+
+// live_soon waits a moment for the live connection of a Mac: the connections of a new Mac are heard in any order.
+fn (mut h Hub) live_soon(mac string) bool {
+	for _ in 0 .. hub_live_wait_ms / 10 {
+		h.mu.lock()
+		there := if m := h.macs[mac] { m.away == '' } else { false }
+		over := h.closing
+		h.mu.unlock()
+		if there || over {
+			return there && !over
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	return false
+}
+
+// user serves the command line: `run`, `stop`, and `status`, which is answered by a `view` every second until the end.
+fn (mut h Hub) user(mut l Link) {
+	mut showing := false
+	for {
+		if showing {
+			l.emit(Msg{ ev: 'view', body: json2.encode(h.view()) }) or { return }
+		}
+		m := l.next(if showing { 1 } else { 0 }) or {
+			if link_idle(err) {
+				continue
+			}
+			return
+		}
+		mut answer := Msg{
+			ev: 'ok'
+		}
+		match m.ev {
+			'status' {
+				showing = true
+				continue
+			}
+			'stop' {
+				h.stop_work()
+			}
+			'run' {
+				answer = h.user_run(m) or {
+					Msg{
+						ev:   'error'
+						body: json2.encode(HubWhy{err.msg()})
+					}
+				}
+			}
+			else {
+				answer = Msg{
+					ev:   'error'
+					body: json2.encode(HubWhy{'unknown command "${m.ev}"'})
+				}
+			}
+		}
+		l.emit(answer) or { return }
+	}
+}
+
+// user_run is `run`: `ok` with the number of jobs added.
+fn (mut h Hub) user_run(m Msg) !Msg {
+	r := json2.decode[HubRun](m.body)!
+	return Msg{
+		ev:   'ok'
+		body: json2.encode(HubAdded{h.run_kind(r.kind, r.ids)!})
+	}
+}
+
+// ---- the live connection of a Mac ----
+
+// live hears a Mac until it is cut or silent for 10 s, and says `alive` every second. This one thread does both: it wakes
+// with each message of the spoke, or after a second, so a Mac that no longer reads delays nobody else.
+fn (mut h Hub) live(mut l Link, hello PlaceHello) {
+	mut m := &HubMac{
+		name:   hello.name
+		cores:  hello.cores
+		places: hello.places
+		link:   l
+	}
+	h.mu.lock()
+	mut old := h.macs[hello.name] or { &HubMac{} }
+	h.mu.unlock()
+	if old.name != '' {
+		h.lost(mut old, 'connected again') // the cut of the old connection was not seen yet
+	}
+	h.mu.lock()
+	h.macs[hello.name] = m
+	h.mu.unlock()
+	eprintln('hub: ${m.name} connected, ${m.places} places')
+	h.lost(mut m, h.hear(mut l, mut m))
+}
+
+// hear is the loop of live; it returns why it ended.
+fn (mut h Hub) hear(mut l Link, mut m HubMac) string {
+	mut heard := place_now()
+	mut sent := 0.0
+	for {
+		if place_now() - sent >= hub_alive_s {
+			l.emit(Msg{ ev: 'alive' }) or { return err.msg() }
+			sent = place_now()
+		}
+		msg := l.next(1) or {
+			if !link_idle(err) {
+				return if err.msg() == '' { 'closed' } else { err.msg() }
+			}
+			if place_now() - heard >= hub_silence_s {
+				return 'silent for ${hub_silence_s} s'
+			}
+			continue
+		}
+		heard = place_now()
+		match msg.ev {
+			'alive' {
+				last := json2.decode[SpokeAlive](msg.body) or { return 'bad alive: ${err.msg()}' }
+				h.mu.lock()
+				m.last = last
+				h.mu.unlock()
+			}
+			'released' {
+				h.released(msg)
+			}
+			'kept' {} // it has started, or its `job` is still on the way: the beat asks again if it is still held
+			else {
+				return 'unknown event "${msg.ev}"'
+			}
+		}
+	}
+	return ''
+}
+
+// lost puts the jobs of a Mac back on the list and closes all its connections. Nothing happens the second time.
+fn (mut h Hub) lost(mut m HubMac, why string) {
+	h.mu.lock()
+	if m.away != '' {
+		h.mu.unlock()
+		return
+	}
+	m.away = time.now().hhmm()
+	m.last = SpokeAlive{}
+	h.jobs.lost(m.name)
+	mut links := [m.link]
+	for mut s in h.places {
+		if s.mac == m.name {
+			s.closed = true
+			s.mine.clear()
+			links << s.link
+		}
+	}
+	h.dirty = true
+	quiet := h.closing
+	h.mu.unlock()
+	if !quiet {
+		eprintln('hub: ${m.name} lost: ${why}')
+	}
+	h.pages.gone(m.name)
+	for mut l in links {
+		l.close()
+	}
+	h.wake()
+}
+
+// released: the spoke gives back a job it had not started.
+fn (mut h Hub) released(m Msg) {
+	key := hub_key(m.job, m.att)
+	h.mu.lock()
+	for mut s in h.places {
+		s.mine.delete(key)
+	}
+	h.jobs.released(m.job, m.att)
+	h.dirty = true
+	h.mu.unlock()
+	h.wake()
+}
+
+// ---- giving ----
+
+// busy tells whether a place runs a job, or is about to. The mutex is held by the caller, here and in the three below.
+fn (s &HubPlace) busy() bool {
+	for _, g in s.mine {
+		if g.stage in [.held, .running] {
+			return true
+		}
+	}
+	return false
+}
+
+// running tells whether a place runs a job: only then does the job it holds wait for something.
+fn (s &HubPlace) running() bool {
+	for _, g in s.mine {
+		if g.stage == .running {
+			return true
+		}
+	}
+	return false
+}
+
+// waits tells whether a job waits that a place of the hub (own) or of a spoke may take.
+fn (h &Hub) waits(own bool) bool {
+	return h.jobs.all.any(it.state == .waiting && (own || !it.hub_only))
+}
+
+// better tells whether a place that runs nothing can take a waiting job instead of `s`, which has one already.
+fn (h &Hub) better(s &HubPlace) bool {
+	return s.busy() && h.places.any(it.ready && !it.closed && !it.busy() && h.waits(it.own))
+}
+
+// wake makes every ready place look for a job. A place with a full queue looks anyway, once it has served it.
+fn (mut h Hub) wake() {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	for s in h.places {
+		if s.ready && !s.closed {
+			s.todo.try_push(Msg{ ev: 'look' })
+		}
+	}
+}
+
+// giver sends what a place asks for, files and jobs, until an empty event. It waits on its queue, without polling.
+fn (mut h Hub) giver(mut s HubPlace) {
+	for {
+		m := <-s.todo
+		if m.ev == '' {
+			return
+		}
+		if m.ev == 'want' {
+			h.send_file(mut s, m) or {
+				h.say('${s.mac}: ${err.msg()}')
+				s.link.close() // the place starts again: an unanswered `want` would block it for ever
+				continue
+			}
+		}
+		h.give(mut s)
+	}
+}
+
+// give sends the longest waiting job to a ready place; when none waits it looks for one to take back from another place.
+fn (mut h Hub) give(mut s HubPlace) {
+	for {
+		h.mu.lock()
+		if !s.ready || s.closed || h.closing || h.memo.paused || h.better(s) {
+			h.mu.unlock()
+			return
+		}
+		job := h.jobs.take(s.mac, s.own, hub_now()) or {
+			h.mu.unlock()
+			h.look_release()
+			return
+		}
+		s.ready = false
+		mut g := &HubGive{
+			key: hub_key(job.id, job.att)
+			mac: s.mac
+			job: job
+		}
+		s.mine[g.key] = g
+		h.dirty = true
+		more := h.waits(true)
+		h.mu.unlock()
+		if more {
+			h.wake() // the places that left this turn to one that ran nothing
+		}
+		m := h.job_msg(mut g, s) or {
+			h.mu.lock()
+			s.ready = true // nothing was sent: the place still has room
+			h.mu.unlock()
+			h.finish(mut s, g, false, err.msg())
+			continue
+		}
+		s.link.emit(m) or { s.link.close() } // its reading thread puts the job back
+		return
+	}
+}
+
+// job_msg makes the message `job`. For the hub itself: no files, they are all there, and Candlesourcd without the relay.
+fn (mut h Hub) job_msg(mut g HubGive, s &HubPlace) !Msg {
+	k := h.cfg.kinds[g.job.kind] or { return error('unknown kind "${g.job.kind}"') }
+	id := g.job.id
+	dir := h.dir_of(k, g.job, s.id)!
+	g.results = k.results.map(config_fill(it, id, dir))
+	g.after = config_fill(k.after, id, dir)
+	mut env := map[string]string{}
+	for name, v in k.env {
+		env[name] = config_fill(v, id, dir)
+		if s.own {
+			env[name] = env[name].replace('127.0.0.1:${h.cfg.candles_port}', h.cfg.candles_to)
+		}
+	}
+	if !s.own {
+		g.needs = h.needs_of(k.needs.map(config_fill(it, id, dir))) or {
+			return error('needs: ${err.msg()}')
+		}
+	}
+	m := Msg{
+		ev:   'job'
+		job:  id
+		att:  g.job.att
+		body: json2.encode(PlaceJobBody{
+			run:     config_fill(k.run, id, dir)
+			env:     env
+			needs:   g.needs
+			results: g.results
+		})
+	}
+	frame_payload(m) or { return error('the list of ${g.needs.len} needed files does not fit in a message') }
+	return m
+}
+
+// send_file answers a `want` in pieces of 1 MB; only a file that a job of this place needs is given.
+fn (mut h Hub) send_file(mut s HubPlace, m Msg) ! {
+	path := json2.decode[PlaceWant](m.body)!.path
+	h.mu.lock()
+	mut size := i64(-1)
+	for _, g in s.mine {
+		for f in g.needs {
+			if f.path == path {
+				size = f.size
+			}
+		}
+	}
+	over := s.closed
+	h.mu.unlock()
+	if over {
+		return
+	}
+	if size < 0 {
+		return error('asks for a file it does not need: ${path}')
+	}
+	mut off := i64(0)
+	for {
+		data := files_piece(h.cfg.root, path, off, place_piece)!
+		if data.len == 0 && off < size {
+			return error('${path} became shorter while it was sent')
+		}
+		s.link.emit(Msg{ ev: 'piece', body: json2.encode(PlacePiece{path, off}), data: data })!
+		off += data.len
+		if off >= size {
+			return
+		}
+	}
+}
+
+// look_release: for each place that runs nothing and finds nothing to do, asks for one job held behind a running one, on
+// any Mac. The spoke decides: it alone knows whether the job has started. Not Jobs.to_release: it does not see which job is
+// about to start, nor one held on the same Mac.
+fn (mut h Hub) look_release() {
+	mut asks := []&HubGive{}
+	mut links := []&Link{}
+	h.mu.lock()
+	if !h.closing && !h.memo.paused {
+		mut asked := 0
+		for s in h.places {
+			for _, g in s.mine {
+				asked += int(g.stage == .held && g.asked > 0)
+			}
+		}
+		for t in h.places {
+			if !t.ready || t.closed || t.busy() || h.waits(t.own) {
+				continue
+			}
+			if asked > 0 {
+				asked-- // a job is already on its way for this one
+				continue
+			}
+			mut g := h.movable(t.own) or { continue }
+			m := h.macs[g.mac] or { continue }
+			g.asked = place_now()
+			asks << g
+			links << m.link
+		}
+	}
+	h.mu.unlock()
+	for i, g in asks {
+		links[i].emit(Msg{ ev: 'release', job: g.job.id, att: g.job.att }) or {}
+	}
+}
+
+// movable is the longest job held behind a running one and not asked for yet; one for the hub only stays on the hub.
+fn (h &Hub) movable(own bool) ?&HubGive {
+	mut best := &HubGive(unsafe { nil })
+	for s in h.places {
+		if s.closed || !s.running() {
+			continue
+		}
+		for _, g in s.mine {
+			if g.stage != .held || g.asked > 0 || (g.job.hub_only && !own) {
+				continue
+			}
+			if isnil(best) || jobs_longer(g.job.usual, best.job.usual) {
+				best = g
+			}
+		}
+	}
+	if isnil(best) {
+		return none
+	}
+	return best
+}
+
+// forget_asks lets a job that was kept a second ago be asked for again: its `job` had not arrived yet.
+fn (mut h Hub) forget_asks() {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	for s in h.places {
+		for _, g in s.mine {
+			if g.asked > 0 && place_now() - g.asked >= hub_beat_s {
+				mut x := unsafe { g }
+				x.asked = 0
+			}
+		}
+	}
+}
+
+// give_back puts the jobs of a place back on the list, except, unless `all`, the ones whose results are travelling. The
+// mutex is held by the caller.
+fn (mut h Hub) give_back(mut s HubPlace, all bool) {
+	for key in s.mine.keys() {
+		g := s.mine[key] or { continue }
+		if g.stage == .over && !all {
+			continue
+		}
+		i := h.jobs.jobs_holds(g.job.id, g.job.att, false)
+		if i >= 0 {
+			h.jobs.jobs_back(i)
+			h.dirty = true
+		}
+		s.mine.delete(key)
+	}
+}
+
+// ---- the connection of a place ----
+
+// place serves one place until its connection ends; what it had not finished goes back on the list.
+fn (mut h Hub) place(mut l Link, id int, mac string, own bool) ! {
+	if !h.live_soon(mac) {
+		return error('a place of ${mac} without its live connection')
+	}
+	mut s := &HubPlace{
+		id:   id
+		mac:  mac
+		own:  own
+		tmp:  os.join_path(h.state, 'tmp', '${id}')
+		link: l
+	}
+	h.mu.lock()
+	h.places << s
+	h.mu.unlock()
+	giver := spawn h.giver(mut s)
+	why := h.read_place(mut s)
+	h.mu.lock()
+	h.give_back(mut s, true)
+	quiet := s.closed || h.closing
+	s.closed = true
+	h.places = h.places.filter(it != s)
+	h.mu.unlock()
+	l.close()
+	s.todo <- Msg{}
+	giver.wait()
+	os.rmdir_all(s.tmp) or {} // made only when results came
+	h.wake()
+	if why != '' && !quiet {
+		return error('place of ${mac}: ${why}')
+	}
+}
+
+// read_place treats the messages of a place until the connection ends; returns why, '' for a plain end.
+fn (mut h Hub) read_place(mut s HubPlace) string {
+	for {
+		// no timeout: a silent Mac is seen on its live connection, and lost() closes this one
+		m := s.link.next(0) or { return err.msg() }
+		h.on_place(mut s, m) or { return err.msg() }
+	}
+	return ''
+}
+
+// on_place treats one message of a place. A result of an attempt that is no longer this place's is ignored.
+fn (mut h Hub) on_place(mut s HubPlace, m Msg) ! {
+	match m.ev {
+		'ready' {
+			h.on_ready(mut s)
+		}
+		'started' {
+			h.on_started(mut s, m)!
+		}
+		'want' {
+			s.todo <- m
+		}
+		'done' {
+			mut g := h.ended(mut s, m) or { return }
+			d := json2.decode[PlaceDone](m.body)!
+			g.seconds = d.seconds
+			g.refs = d.results
+			s.results << g
+			if s.results.len == 1 {
+				h.next_results(mut s)
+			}
+		}
+		'failed' {
+			mut g := h.ended(mut s, m) or { return }
+			d := json2.decode[PlaceFailed](m.body)!
+			g.seconds = d.seconds
+			h.finish(mut s, g, false, d.why)
+		}
+		'piece' {
+			h.on_piece(mut s, m)!
+		}
+		else {
+			return error('unknown event "${m.ev}"')
+		}
+	}
+}
+
+// on_ready: the place has room. A job still held was dropped by the place; `released` or `failed` will say why.
+fn (mut h Hub) on_ready(mut s HubPlace) {
+	h.mu.lock()
+	s.ready = true
+	for _, mut g in s.mine {
+		if g.stage == .held {
+			g.stage = .loose
+		}
+	}
+	h.mu.unlock()
+	s.todo.try_push(Msg{ ev: 'look' })
+}
+
+// on_started: the program runs. When the job is no longer this place's (stopped or given back while it was on its way),
+// the connection is closed: that stops this program, and only this one.
+fn (mut h Hub) on_started(mut s HubPlace, m Msg) ! {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	mut g := s.mine[hub_key(m.job, m.att)] or { return error('${m.job} started but it was taken back') }
+	if !h.jobs.started(m.job, m.att, hub_now()) {
+		return error('${m.job} started twice')
+	}
+	g.stage = .running
+	h.dirty = true
+}
+
+// ended: the program of a job has ended. The place looks for work again when it has nothing else.
+fn (mut h Hub) ended(mut s HubPlace, m Msg) ?&HubGive {
+	h.mu.lock()
+	mut g := s.mine[hub_key(m.job, m.att)] or {
+		h.mu.unlock()
+		return none
+	}
+	if g.stage == .over {
+		h.mu.unlock()
+		return none
+	}
+	g.stage = .over
+	h.mu.unlock()
+	s.todo.try_push(Msg{ ev: 'look' })
+	return g
+}
+
+// finish records the end of a job, once its results are installed. A bad one on a spoke goes back on the list for the
+// hub, which is told once with its reason; without places of its own the hub cannot try again.
+fn (mut h Hub) finish(mut s HubPlace, g &HubGive, ok bool, why string) {
+	h.mu.lock()
+	s.mine.delete(g.key)
+	last := s.own || h.own_places() == 0
+	counted := h.jobs.finished(g.job.id, g.job.att, ok, why, g.seconds, last)
+	if counted && ok && g.after != '' {
+		h.memo.afters << HubAfter{g.job.id, g.after}
+		h.afterq.post()
+	}
+	h.dirty = true
+	h.mu.unlock()
+	if counted && !ok {
+		eprintln('hub: ${g.job.id} failed on ${g.mac}: ${why}')
+	}
+	h.wake()
+}
+
+// ---- results ----
+
+// next_results takes the finished jobs of a place one after the other: it stops at the first whose files must come. So the
+// files asked for at one time are those of one job, less than the queues of both sides can hold.
+fn (mut h Hub) next_results(mut s HubPlace) {
+	for s.results.len > 0 {
+		mut g := s.results[0]
+		coming := h.fetch(mut s, mut g) or {
+			h.finish(mut s, g, false, 'results: ${err.msg()}')
+			false
+		}
+		if coming {
+			return
+		}
+		s.results.delete(0)
+	}
+}
+
+// fetch asks for the result files that differ here; true = they are on their way. None: the job is finished at once.
+fn (mut h Hub) fetch(mut s HubPlace, mut g HubGive) !bool {
+	if !s.own {
+		for f in g.refs {
+			if !hub_under(f.path, g.results) {
+				return error('${f.path} is not a result of this job')
+			}
+		}
+		g.missing = files_missing(h.cfg.root, g.refs)
+	}
+	for f in g.missing {
+		if f.sha != '' {
+			g.open[f.path] = f
+		}
+	}
+	if g.open.len == 0 {
+		h.install(mut s, mut g)!
+		return false
+	}
+	for path, _ in g.open {
+		s.link.emit(Msg{
+			ev:   'want'
+			job:  g.job.id
+			att:  g.job.att
+			body: json2.encode(PlaceWant{path})
+		}) or { return true } // cut: the reading loop ends and the job goes back on the list
+	}
+	return true
+}
+
+// hub_under tells whether a path is one of the results asked for, or in one of them.
+fn hub_under(path string, results []string) bool {
+	p := path.split('/').filter(it != '' && it != '.').join('/')
+	return results.any(fn [p] (r string) bool {
+		clean := r.split('/').filter(it != '' && it != '.').join('/')
+		return clean == '' || p == clean || p.starts_with(clean + '/')
+	})
+}
+
+// on_piece stores a piece of the results being received. A piece of a job that has been given up is ignored.
+fn (mut h Hub) on_piece(mut s HubPlace, m Msg) ! {
+	pc := json2.decode[PlacePiece](m.body)!
+	if s.results.len == 0 || s.results[0].key != hub_key(m.job, m.att) {
+		return
+	}
+	mut g := s.results[0]
+	f := g.open[pc.path] or { return }
+	h.store(mut s, mut g, f, pc.offset, m.data) or {
+		h.finish(mut s, g, false, 'results: ${err.msg()}')
+		g.open.clear()
+	}
+	if g.open.len == 0 {
+		os.rmdir_all(s.tmp) or {}
+		s.results.delete(0)
+		h.next_results(mut s)
+	}
+}
+
+// store writes one piece; the last one of the job installs its results.
+fn (mut h Hub) store(mut s HubPlace, mut g HubGive, f FileRef, offset i64, data []u8) ! {
+	os.mkdir_all(s.tmp)!
+	files_receive(s.tmp, f, offset, data)!
+	g.got[f.path] = g.got[f.path] + data.len
+	if g.got[f.path] < f.size {
+		return
+	}
+	g.open.delete(f.path)
+	if g.open.len == 0 {
+		h.install(mut s, mut g)!
+	}
+}
+
+// install checks and installs the results, then finishes the job. Not when the job was given to someone else meanwhile.
+fn (mut h Hub) install(mut s HubPlace, mut g HubGive) ! {
+	h.mu.lock()
+	current := h.jobs.jobs_holds(g.job.id, g.job.att, false) >= 0
+	h.mu.unlock()
+	if current && !s.own {
+		files_install(s.tmp, h.cfg.root, g.missing)!
+	}
+	h.finish(mut s, g, true, '')
+}
