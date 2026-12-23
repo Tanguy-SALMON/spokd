@@ -26,7 +26,7 @@ It needs an Apple chip. It needs no V, no git, no source code and no ssh.
 
 | Command | What it does |
 |---|---|
-| `spokd status` | what each Mac is doing, what is left, what failed and why |
+| `spokd status` | live, every second: what each Mac is doing, the progress, what is left, what failed and why |
 | `spokd run studies` | recalculates the studies that are out of date |
 | `spokd run pick` | recalculates "This week's set" |
 | `spokd run growth` | recalculates the growth snapshots |
@@ -37,8 +37,11 @@ What `spokd status` will look like (example, not real output):
 
 ```
 studies   61 done   4 failed   30 left
-hub    6 jobs   scalper-v3 23 s, volume-spike 11 s, ...
-m1     8 jobs   opening-fade 4 s, regime-side 12 s, ...
+hub    6 jobs   load 7.9/10   idle 0.0 s
+       scalper-v3     23 s   ~92 %   writing by-symbol
+       volume-spike   11 s   ~40 %   loading SPY
+m1     8 jobs   load 7.4/8    idle 0.1 s
+       opening-fade    4 s   ~55 %   loading IWM
 m2     away since 14:02 (asleep or off)
 failed
   regime-exits   hub   no 1Min candles for SQQQ
@@ -61,11 +64,24 @@ code, none of its options.
 | `ready` | spoke | "I have room": one per free place |
 | `job` | hub | the work to do |
 | `done` / `failed` | spoke | the results, or the exact error |
-| `alive` | spoke | still here; without it for 20 s, its jobs go back on the list |
+| `alive` | both, every second | still here, with the progress of every job; after 10 s of silence the jobs go back on the list |
 | `stop` | hub | stop the work |
 
 A spoke asks for work (`ready`) instead of receiving a share in advance. Our jobs last from 2 seconds to an hour, so this is what keeps
 every Mac busy: a faster Mac simply asks more often.
+
+### Always connected
+
+Hub and spoke keep one connection open all the time, also when there is no work. Every second the spoke sends `alive`: for each job, the
+time spent, the usual time, and the last line the program printed; and the load and free memory of the Mac. `spokd status` stays open
+and shows it live, refreshed every second. A percentage is time spent against usual time, so it is an estimate, marked `~`.
+
+### No dead time between two jobs
+
+- Each spoke holds the next jobs in advance, one per place, with their files already there. When a job ends, the next one starts at once.
+- Results travel to the hub while the next job is already running.
+- When the list is empty, a job held in advance goes to any Mac that has room, so none waits behind a long job.
+- `spokd status` shows how long each Mac's places were idle, so a gap can be seen. Goal: under 0.1 s between two jobs.
 
 ## 3. How it works
 
@@ -135,7 +151,7 @@ Spokd/
 
 | Step | What you get | How we know it works |
 |---|---|---|
-| 1. Hub, spoke, studies | the M1 finds the hub and shares the studies | same values as on the hub for 5 studies; at least as fast as `farm.sh` (105 studies in about 4 minutes); no job lost when the M1 is cut off |
+| 1. Hub, spoke, studies | the M1 finds the hub and shares the studies | same values as on the hub for 5 studies; at least as fast as `farm.sh` (105 studies in about 4 minutes); no job lost when the M1 is cut off; under 0.1 s between two jobs; progress every second |
 | 2. Pages through the hub | pages use any spoke, without the ssh tunnel | same answer as today; the page still loads when no spoke is there |
 | 3. `spokd install` on the M1 | starts with the Mac, stays awake, no ssh | killed, it comes back by itself |
 | 4. Weekly pick and growth | the two longest waits are shared | same picks as the one-by-one run (40 minutes today); growth snapshots land on the hub |
