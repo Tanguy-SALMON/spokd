@@ -147,3 +147,37 @@ fn test_view_removes_control_characters() {
 		assert b == `\n` || (b >= 0x20 && b != 0x7f), 'control byte ${b} left in output'
 	}
 }
+
+// test_view_estimate_above_99_percent_stays_99: a job slower than usual shows "~99 %" (an estimate is
+// never 100 or more), even for absurd times, and the columns stay aligned.
+fn test_view_estimate_above_99_percent_stays_99() {
+	jobs := [
+		ViewJob{ id: 'exact', seconds: 100, usual: 100, line: 'a' },
+		ViewJob{ id: 'slow', seconds: 250, usual: 100, line: 'b' },
+		ViewJob{ id: 'absurd', seconds: 1000000000, usual: 0.001, line: 'c' },
+		ViewJob{ id: 'under', seconds: 99, usual: 100, line: 'd' },
+		ViewJob{ id: 'zero', seconds: 0, usual: 100, line: 'e' },
+	]
+	v := View{ kind: 'studies', macs: [ViewMac{ name: 'hub', cores: 4, load: 1.0, jobs: jobs }] }
+	got := view_text(v, 80)
+	want := [
+		'studies   0 done   0 failed   0 left',
+		'hub   5 jobs   load 1.0/4   idle 0.0 s',
+		'       exact           100 s   ~99 %   a',
+		'       slow            250 s   ~99 %   b',
+		'       absurd   1000000000 s   ~99 %   c',
+		'       under            99 s   ~99 %   d',
+		'       zero              0 s   ~0 %    e',
+	].join('\n')
+	assert got == want, 'got:\n${got}\nwant:\n${want}'
+}
+
+// test_view_estimate_extremes: a huge, infinite or NaN quotient is capped before any integer cast.
+fn test_view_estimate_extremes() {
+	assert view_estimate(ViewJob{ seconds: 1e300, usual: 1e-300 }) == '~99 %'
+	zero := 0.0
+	assert view_estimate(ViewJob{ seconds: zero / zero, usual: 5 }) == '~0 %'
+	assert view_estimate(ViewJob{ seconds: -3, usual: 5 }) == '~0 %'
+	assert view_estimate(ViewJob{ seconds: 99.9, usual: 100 }) == '~99 %'
+	assert view_estimate(ViewJob{ seconds: 3, usual: 0 }) == 'new'
+}

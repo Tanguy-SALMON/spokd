@@ -177,11 +177,19 @@ pub fn (mut j Jobs) released(id string, att int) {
 	}
 }
 
+// jobs_hub_name is the name the hub gives itself as a Mac (PLAN.md, Decisions: "connected to itself ... under the name hub").
+const jobs_hub_name = 'hub'
+
 // to_release finds a job held (not running) by another Mac that could be taken back for `mac`, which has
-// room: only when nothing waits. The hub then sends `release` to the holder, which decides.
+// room: only when nothing waits that `mac` could take. A job waiting for the hub only does not count for a
+// spoke, and a hub-only job is never offered to a spoke. The hub then sends `release` to the holder, which decides.
 pub fn (j &Jobs) to_release(mac string) ?Job {
+	spoke := mac != jobs_hub_name
 	mut best := -1
 	for i, x in j.all {
+		if x.hub_only && spoke {
+			continue
+		}
 		if x.state == .waiting {
 			return none
 		}

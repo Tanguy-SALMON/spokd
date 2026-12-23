@@ -179,14 +179,15 @@ fn view_estimate(j ViewJob) string {
 	if j.usual <= 0 {
 		return view_est_new
 	}
-	mut p := int(j.seconds * 100 / j.usual)
-	if p > 99 {
-		p = 99
+	// capped as a float first: a huge or NaN quotient must never reach an integer cast
+	q := j.seconds * 100 / j.usual
+	if q != q || q < 0 {
+		return '~0 %'
 	}
-	if p < 0 {
-		p = 0
+	if q > 99 {
+		return '~99 %'
 	}
-	return '~${p} %'
+	return '~${int(q)} %'
 }
 
 // view_mac_lines is the block of one Mac: its header line, then one line per job.

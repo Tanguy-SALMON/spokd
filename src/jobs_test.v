@@ -245,7 +245,8 @@ fn test_random_operations() ! {
 				if t := j.to_release(mac) {
 					assert t.mac != mac
 					assert t.state == .held
-					assert jt_count(j, .waiting) == 0
+					assert is_hub || !t.hub_only
+					assert j.all.filter(it.state == .waiting && (is_hub || !it.hub_only)).len == 0
 				}
 			}
 		}
@@ -272,4 +273,39 @@ fn test_random_operations() ! {
 	}
 	jt_check(j, added, atts, -1)
 	assert jt_count(j, .done) + jt_count(j, .failed) == added.len
+}
+
+// jt_hub_only makes a list where job `h` has failed once on a spoke (so it waits for the hub only).
+fn jt_hub_only(mut j Jobs) {
+	j.add('s', ['h'])
+	t := j.take('m3', false, 0) or { panic('nothing to take') }
+	assert j.finished(t.id, t.att, false, 'boom', 1.0, false)
+	assert jt_find(j, 'h').hub_only && jt_find(j, 'h').state == .waiting
+}
+
+// test_to_release_ignores_a_waiting_hub_only_job: a job waiting for the hub only does not stop the
+// release of a held job to a spoke (but the hub itself still sees that something waits for it).
+fn test_to_release_ignores_a_waiting_hub_only_job() ! {
+	mut j := Jobs{}
+	jt_hub_only(mut j)
+	j.add('s', ['a'])
+	a := j.take('m1', false, 0)? // a is taken by a spoke; h is never offered to it
+	assert a.id == 'a'
+	r := j.to_release('m2')?
+	assert r.id == 'a' && r.mac == 'm1'
+	assert j.to_release('hub') == none
+}
+
+// test_to_release_never_offers_a_hub_only_job_to_a_spoke: a hub-only job held by the hub stays there.
+fn test_to_release_never_offers_a_hub_only_job_to_a_spoke() ! {
+	mut j := Jobs{}
+	jt_hub_only(mut j)
+	h := j.take('hub', true, 0)?
+	assert h.id == 'h'
+	assert j.to_release('m2') == none
+	// a normal job held by the hub is still offered
+	j.add('s', ['n'])
+	n := j.take('hub', true, 0)?
+	assert n.id == 'n'
+	assert j.to_release('m2')?.id == 'n'
 }

@@ -146,7 +146,10 @@ fn test_config_real_file() {
 	assert c.places['hub'] == 6 && c.places['m1'] == 8
 	k := c.kinds['studies']
 	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18121'
-	assert k.env['BACKTESTD_ALGOMATIC_SOURCE'] == '\$HOME/legacy-research'
+	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back
+	assert 'BACKTESTD_ALGOMATIC_SOURCE' !in k.env
+	assert k.env['BACKTESTD_CACHE_DIR'] == 'data/cache'
+	assert k.env.len == 2
 	assert k.run.contains('leaderboard-save {id} ../{dir}')
 	assert k.after.contains('survivors-best {id}')
 	assert k.results == ['{dir}/leaderboard', '{dir}/by-symbol']
@@ -247,4 +250,80 @@ fn test_key_wrong_size_is_an_error() {
 		return
 	}
 	assert false, 'a key of 5 bytes was accepted'
+}
+
+// test_config_port_too_big_is_refused: numbers that wrap or lose precision when cut to an int are not ports.
+fn test_config_port_too_big_is_refused() {
+	bad := ['4294975436', '4294967297', '18446744073709559756', '9223372036854783948', '1e19',
+		'65536', '8140.5', '-8140']
+	// (1e400 is refused earlier, as not JSON)
+	for i, n in bad {
+		for field in ['hub_port', 'find_port', 'candles_port', 'pages_port'] {
+			text := '{"${field}":${n},"places":{"hub":2},"kinds":{}}'
+			p := config_test_write('port${i}', text)
+			defer {
+				os.rmdir_all(os.dir(p)) or {}
+			}
+			if c := config_load(p) {
+				assert false, 'accepted ${field}=${n} as ${c.hub_port}/${c.find_port}/${c.candles_port}/${c.pages_port}'
+			} else {
+				assert err.msg().contains(field), 'the error does not name ${field}: ${err.msg()}'
+			}
+		}
+	}
+}
+
+// test_key_file_must_be_owner_only: a key that others can read is refused (and never printed).
+fn test_key_file_must_be_owner_only() {
+	home := config_test_tmp('home4')
+	old := os.getenv('HOME')
+	os.setenv('HOME', home, true)
+	defer {
+		os.setenv('HOME', old, true)
+		os.rmdir_all(home) or {}
+	}
+	key_load_or_create()!
+	file := os.join_path(home, '.spokd', 'key')
+	for mode in [0o644, 0o640, 0o604, 0o660, 0o666] {
+		os.chmod(file, mode)!
+		if _ := key_load_or_create() {
+			assert false, 'a key file of mode ${mode:o} was accepted'
+		} else {
+			assert err.msg().contains(file) && err.msg().contains('600'), err.msg()
+		}
+	}
+	os.chmod(file, 0o400)! // read-only for the owner is fine
+	assert key_load_or_create()!.len == 32
+}
+
+// test_key_appears_complete_or_not_at_all: 16 threads create (25 times) the key at the same moment; every one of them
+// gets the same 32 bytes, none sees a half written file, and nothing but `key` stays in the folder.
+fn test_key_appears_complete_or_not_at_all() {
+	for round in 0 .. 25 {
+		config_test_key_race(round) or { assert false, err.msg() }
+	}
+}
+
+// config_test_key_race: one round of the race, in a new HOME.
+fn config_test_key_race(round int) ! {
+	home := config_test_tmp('home5-${round}')
+	old := os.getenv('HOME')
+	os.setenv('HOME', home, true)
+	defer {
+		os.setenv('HOME', old, true)
+		os.rmdir_all(home) or {}
+	}
+	mut ts := []thread ![]u8{}
+	for _ in 0 .. 16 {
+		ts << spawn key_load_or_create()
+	}
+	mut keys := [][]u8{}
+	for t in ts {
+		keys << t.wait() or { panic('a thread saw ${err.msg()}') }
+	}
+	for k in keys {
+		assert k == keys[0]
+		assert k.len == 32
+	}
+	assert os.ls(os.join_path(home, '.spokd'))! == ['key']
 }

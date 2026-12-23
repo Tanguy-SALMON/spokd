@@ -182,3 +182,19 @@ fn test_50_short_programs_and_no_zombie() {
 	}
 	assert os.read_lines(os.join_path(d, 'log'))!.len == 50
 }
+
+// test_last_line_of_a_log_over_2_gb: the log is a sparse file of 4 GB (no real disk use); the program
+// appends one line to it and last_line must read the end, not overflow an int offset.
+fn test_last_line_of_a_log_over_2_gb() {
+	d := proc_tmp('big')
+	defer { os.rmdir_all(d) or {} }
+	log := os.join_path(d, 'log')
+	os.write_file(log, 'start\n')!
+	os.truncate(log, u64(4) * 1024 * 1024 * 1024)!
+	mut p := proc_start('yes filler | head -n 1000; echo the-end-line', d, {}, log)!
+	code := p.wait()
+	assert code == 0
+	line := p.last_line()
+	assert line == 'the-end-line', 'last_line: "${line}"'
+	assert os.file_size(log) > u64(4) * 1024 * 1024 * 1024
+}

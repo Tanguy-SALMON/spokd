@@ -227,21 +227,38 @@ pub fn key_load_or_create() ![]u8 {
 		return key_read(file)
 	}
 	key := rand.bytes(key_size)!
-	mut f := os.open_file(file, 'wx', 0o600) or {
-		if os.exists(file) { // another process created it first
-			return key_read(file)
+	config_key_publish(file, key)!
+	return key_read(file)
+}
+
+// config_key_publish: writes `key` to a private temporary file, closes it, then hard-links it to `file`. The link either
+// creates the complete file or fails because the file exists (another process won): `file` is never seen half written.
+// Whoever loses the race keeps the winner's key (the caller reads `file` afterwards). The temporary name is removed at the end.
+fn config_key_publish(file string, key []u8) ! {
+	tmp := '${file}.tmp-${rand.bytes(8)!.hex()}'
+	defer {
+		os.rm(tmp) or {}
+	}
+	mut f := os.open_file(tmp, 'wx', 0o600) or { return error('cannot create ${tmp}: ${err.msg()}') }
+	f.write(key) or {
+		f.close()
+		return error('cannot write ${tmp}: ${err.msg()}')
+	}
+	f.close()
+	os.link(tmp, file) or {
+		if os.exists(file) { // another process created it first: its key stands
+			return
 		}
 		return error('cannot create ${file}: ${err.msg()}')
 	}
-	defer {
-		f.close()
-	}
-	f.write(key)!
-	return key
 }
 
 // key_read: the key file, 32 bytes exactly, owner-only.
 fn key_read(file string) ![]u8 {
+	mode := os.stat(file)!.mode & 0o777
+	if mode & 0o077 != 0 {
+		return error('${file}: the key file must be readable by its owner only (mode 600), this one has mode ${mode:o}')
+	}
 	b := os.read_bytes(file)!
 	if b.len != key_size {
 		return error('${file}: the key must be ${key_size} bytes, this file has ${b.len}')

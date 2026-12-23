@@ -331,3 +331,47 @@ fn test_cache_notices_a_changed_file_and_hides_itself() {
 		assert false
 	}
 }
+
+// test_a_read_error_is_an_error_not_the_end: reading a folder as a file fails (EISDIR); the old code
+// took that for the end of the file and answered the sha of an empty file.
+fn test_a_read_error_is_an_error_not_the_end() {
+	root := ft_dir('readerr')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.mkdir_all(os.join_path(root, 'd'))!
+	if sha := files_sha256(os.join_path(root, 'd')) {
+		assert false, 'a read error gave the sha ${sha}'
+	}
+	// an ordinary file and an empty one still work
+	os.write_file(os.join_path(root, 'e'), '')!
+	assert files_sha256(os.join_path(root, 'e'))! == sha256.hexhash('')
+}
+
+// test_cache_forgets_deleted_files: a deleted file leaves no line in the cache, even when only
+// another path is listed afterwards.
+fn test_cache_forgets_deleted_files() {
+	root := ft_dir('forget')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.write_file(os.join_path(root, 'a.txt'), 'aaaa')!
+	os.write_file(os.join_path(root, 'b.txt'), 'bbbb')!
+	files_list(root, ['.'])!
+	cache := os.join_path(root, '.spokd-sha.json')
+	assert json2.decode[map[string]FilesCacheEntry](os.read_file(cache)!)!.len == 2
+	os.rm(os.join_path(root, 'a.txt'))!
+	files_list(root, ['b.txt'])!
+	m := json2.decode[map[string]FilesCacheEntry](os.read_file(cache)!)!
+	assert 'a.txt' !in m, 'the sha of a deleted file stayed in the cache'
+	assert 'b.txt' in m
+	// files_missing forgets too
+	os.rm(os.join_path(root, 'b.txt'))!
+	files_missing(root, [FileRef{
+		path: 'zz.txt'
+		sha:  'f'.repeat(64)
+		size: 1
+	}])
+	m2 := json2.decode[map[string]FilesCacheEntry](os.read_file(cache)!)!
+	assert m2.len == 0, 'cache after missing: ${m2.keys()}'
+}

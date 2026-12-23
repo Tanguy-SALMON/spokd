@@ -92,9 +92,9 @@ pub fn (mut p Proc) wait() int {
 pub fn (p &Proc) last_line() string {
 	mut f := os.open(p.log) or { return '' }
 	defer { f.close() }
-	size := int(os.file_size(p.log))
-	n := if size < proc_tail_bytes { size } else { proc_tail_bytes }
-	f.seek(i64(size - n), .start) or { return '' }
+	size := i64(os.file_size(p.log)) // a log may be larger than 2 GB: never an int
+	n := int(if size < proc_tail_bytes { size } else { i64(proc_tail_bytes) })
+	f.seek(size - n, .start) or { return '' }
 	mut buf := []u8{len: n}
 	got := f.read(mut buf) or { return '' }
 	text := buf[..got].bytestr()

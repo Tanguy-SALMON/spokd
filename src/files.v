@@ -66,9 +66,14 @@ fn files_sha256(path string) !string {
 	C.CC_SHA256_Init(&ctx)
 	mut buf := []u8{len: files_piece_max}
 	for {
-		n := f.read(mut buf) or { break }
+		n := f.read(mut buf) or {
+			if err is os.Eof {
+				break
+			}
+			return error('cannot read ${path}: ${err.msg()}') // a read error is never the end of the file
+		}
 		if n <= 0 {
-			break
+			return error('cannot read ${path}: empty read before the end')
 		}
 		C.CC_SHA256_Update(&ctx, buf.data, u32(n))
 	}
@@ -133,6 +138,19 @@ fn files_save_cache(root string, m map[string]FilesCacheEntry) ! {
 	os.rename(tmp, final) or {
 		os.rm(tmp) or {}
 		return err
+	}
+}
+
+// files_forget drops the cache lines of files that no longer exist (they would grow the cache for ever
+// and a new file at the same path must never find an old sha). Sets `changed` when it dropped any.
+fn files_forget(root string, mut cache map[string]FilesCacheEntry, mut changed &bool) {
+	for rel in cache.keys() {
+		if !os.is_file(os.join_path(root, rel)) {
+			cache.delete(rel)
+			unsafe {
+				*changed = true
+			}
+		}
 	}
 }
 
@@ -206,6 +224,7 @@ pub fn files_list(root string, paths []string) ![]FileRef {
 		}
 		files_walk(root, real_root, clean, []string{}, mut out, mut cache, mut changed)!
 	}
+	files_forget(real_root, mut cache, mut changed)
 	if changed {
 		files_save_cache(real_root, cache)!
 	}
@@ -237,6 +256,7 @@ pub fn files_missing(root string, want []FileRef) []FileRef {
 			out << w
 		}
 	}
+	files_forget(real_root, mut cache, mut changed)
 	if changed {
 		files_save_cache(real_root, cache) or {}
 	}
