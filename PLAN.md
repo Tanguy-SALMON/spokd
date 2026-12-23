@@ -161,3 +161,13 @@ the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view`
 | `jobs.v` | `to_release(mac)`: jobs waiting for the hub only must not stop the release of a held job to a spoke, and a hub-only job is never offered to a spoke |
 | `proc.v` | the log may be larger than 2 GB |
 | `view.v` | a test for an estimate above 99 % |
+
+## Carried over from the checks of phases 2 and 3
+
+| File | To fix or respect |
+|---|---|
+| `link.v` | `close()` calls `shutdown` while still holding its mutex; an explicit write timeout after the handshake (today the 5 s of the handshake stays) |
+| `hub.v` | a spoke that names itself `hub` is refused (the name decides who gets hub-only jobs) |
+| `hub.v` | call `Pages.gone(mac)` when the live connection of a Mac is lost |
+| `spoke.v` | the `dial` given to `relay_page` fails once the hub is gone or on stop: it is the only way its slots end |
+| all | `relay_pipe` closes the connection and the Link: never reuse them |
