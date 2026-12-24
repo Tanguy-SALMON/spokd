@@ -279,7 +279,7 @@ fn test_config_real_file() {
 	assert c.hub_port == 8140 && c.find_port == 8141
 	assert c.candles_port == 18122 && c.candles_to == '127.0.0.1:8120'
 	assert c.pages_port == 18103 && c.pages_to == '127.0.0.1:8102'
-	assert c.places['hub'] == 6 && c.places['m1'] == 8
+	assert c.places['hub'] == 0 && c.places['m1'] == 8
 	k := c.kinds['studies']
 	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18122'
 	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back

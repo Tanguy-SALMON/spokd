@@ -85,6 +85,22 @@ Two optional entries of `spokd.json` say who gets the work and what a spoke does
 "cleanup": "zsh -c 'source ~/.zsh/freemem.zsh; freemem --calc'"
 ```
 
+### A hub that takes no jobs
+
+When the hub Mac is your working Mac and it is busy, give it no places: every job then goes to the spokes.
+
+```json
+"places": { "hub": 0, "m1": 8 }
+```
+
+Then run `spokd install hub` again, when no run is going. Two things change:
+
+- A job that fails on a spoke is not tried again on the hub: it is listed as failed.
+- With no spoke connected, the jobs wait until one connects. A program that waits for them needs its own time limit and
+  its own way to compute without them.
+
+To give the hub its places back, set the number again (or remove the `hub` entry: one job per core) and reinstall.
+
 - `priority`: a waiting job goes to the first Mac in this order that has a free place and may take one (not too hot, memory
   pressure not critical, its 1-minute load not above its cores while it runs a job (cores unknown: not checked), the job's memory
   fits, no job given to it in the last 5 s while it runs others). A Mac not listed comes

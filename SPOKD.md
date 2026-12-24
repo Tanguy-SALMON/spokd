@@ -139,7 +139,7 @@ and shows it live, refreshed every second. A percentage is time spent against us
 
 - **One program, `spokd`**, in V, with no library to install. `spokd hub` runs on the main Mac, `spokd spoke` on the others. The hub also works.
 - **The spoke connects to the hub**, never the reverse, so a spoke opens no port on the network.
-- **Places:** a spoke opens one connection per job it can run at once: one per core to start with, set by `places` in the config.
+- **Places:** a spoke opens one connection per job it can run at once: one per core to start with, set by `places` in the config. `"hub": 0` gives the hub no places (README, "A hub that takes no jobs").
 - **Longest first:** the hub remembers how long each job took and hands out the long ones first, so a run does not end on one long job.
   Jobs added with `spokd run --first` go before all the others (event `run_first`, same body as `run`; a hub that does not know it
   answers "unknown command").
