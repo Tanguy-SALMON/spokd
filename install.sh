@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Spokd on a spoke Mac (Apple chip, macOS 15 or later), like Ollama:
+# Installs Spokd on a spoke Mac (Apple chip, macOS 11 or later), like Ollama:
 #
 #   curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh
 #

@@ -1,16 +1,21 @@
 # Spokd architecture
 
-A map of the program as the code has it (`src/`, checked on 2026-12-24). What it is for and the plan: [SPOKD.md](SPOKD.md),
-[PLAN.md](PLAN.md). Where those texts and the code disagree, this page follows the code (list at the end).
+A map of the program as the code has it (`src/`, `install.sh`, `tools/`, checked on 2026-12-24 at the commit that added `install.sh`).
+How to install and use it: [README.md](README.md). What it is for and the plan: [SPOKD.md](SPOKD.md), [PLAN.md](PLAN.md). Where those
+texts and the code disagree, this page follows the code (list at the end).
 
 ## 1. What Spokd does
 
-Spokd lets your two Macs share Backtestd's long calculations. The main Mac runs `spokd hub`: it keeps the list of work, the
-candles (Candlesourcd) and the results. The other Mac (the M1) runs `spokd spoke`: it finds the hub on the network by itself,
-receives the program and files it needs, runs jobs, and sends the results back. The hub also works, as a spoke named `hub`,
-but a free place of the M1 takes a waiting job first. You type `spokd run studies` on the main Mac, watch `spokd status`,
-and `spokd stop` pauses everything; the next `run` continues. If the M1 disappears, its jobs go back on the list and the hub
-does them. What the work is comes from one file in the app: `Backtestd/spokd.json` (today one kind, `studies`).
+Spokd lets several Macs share an app's long calculations (written for Backtestd). The main Mac runs `spokd hub`: it keeps the list of
+work, the candles (Candlesourcd) and the results. Every other Mac runs `spokd spoke`: it finds the hub on the network by itself,
+receives the program and the files it needs, runs jobs and sends the results back. The hub also works, as a spoke named `hub`, but a
+free place of another Mac takes a waiting job first. You type `spokd run studies` on the hub, watch `spokd status`, and `spokd stop`
+pauses everything; the next `run` continues. If a spoke disappears, its jobs go back on the list and another Mac does them. What the
+work is comes from one file in the app: `spokd.json` (section 7; today one kind, `studies`).
+
+Both roles run as services: the hub as a per-user LaunchAgent (`spokd install hub`, no sudo), each spoke as a LaunchDaemon
+(`spokd install`, usually through `install.sh`). The programs are built with clang, which links the garbage collector into them: a spoke
+needs no V and no `libgc.dylib`, neither for `spokd` nor for the job program it receives.
 
 ## 2. Mind map
 
@@ -22,10 +27,12 @@ mindmap
         list of work, jobs.v
         own spoke named hub
         installs results, runs after
-      spoke on the M1
+        LaunchAgent of the user, no sudo
+      spoke on each other Mac
         finds the hub by beacon
         places run jobs
         keeps the Mac awake with caffeinate
+        LaunchDaemon, run as the user
     Connections
       beacon UDP 8141 every 2 s
       hub TCP 8140, spokes dial in
@@ -50,79 +57,40 @@ mindmap
       sha256 of each file, only missing ones travel
       pieces of 1 MB
       checked in tmp, then installed
+    Install and release
+      install.sh, curl then sh
+      checksum from the dist branch
+      tools release.sh publishes dist
+      built with clang, no V on a spoke
     Commands
       hub, spoke
       run, status, stop
       code, join
-      install, LaunchDaemon on a spoke
+      install, install hub
 ```
 
-Same map as text:
+## 3. The Macs and their ports
 
-```
-Spokd
-├── Roles
-│   ├── hub (main Mac)
-│   │   ├── list of work (jobs.v)
-│   │   ├── own spoke named "hub"
-│   │   └── installs results, runs `after`
-│   └── spoke (M1)
-│       ├── finds the hub by beacon
-│       ├── places run jobs
-│       └── keeps the Mac awake (caffeinate -s)
-├── Connections
-│   ├── beacon: UDP 8141, every 2 s
-│   ├── hub: TCP 8140, spokes dial in
-│   └── kinds of link (first message `hello`, field `use`)
-│       ├── live: `config`, then `alive` every second
-│       ├── place: one per job slot
-│       ├── candles: relay to Candlesourcd
-│       ├── page: relay to a Backtestd API
-│       └── user: the command line, on the hub only
-├── Security
-│   ├── shared key, 32 bytes, ~/.spokd/key
-│   ├── handshake proves the key (HMAC-SHA256)
-│   └── every message signed, not encrypted
-├── Work
-│   ├── kind "studies" in spokd.json
-│   ├── build, list, dir, run, after
-│   ├── longest job first
-│   ├── next job held ready in each place
-│   ├── failed on a spoke: retried once on the hub
-│   └── lost spoke: its jobs back on the list
-├── Files
-│   ├── sha256 of each file, only missing ones travel
-│   ├── pieces of 1 MB
-│   └── checked in tmp, then installed
-└── Commands
-    ├── hub, spoke
-    ├── run, status, stop
-    ├── code, join
-    └── install (LaunchDaemon on a spoke)
-```
-
-## 3. The two Macs
-
-Arrows point from the side that opens the connection. A spoke opens no port to the network; everything it serves is on
-127.0.0.1.
+Arrows point from the side that opens the connection. A spoke opens no TCP port to the network: what it serves is on 127.0.0.1. It
+listens on UDP 8141 for the beacon while it looks for the hub (not when started with `--hub`).
 
 ```mermaid
 flowchart LR
   subgraph MAIN["Main Mac: spokd hub"]
     CLI["spokd run / status / stop"]
     HUB["hub<br/>TCP 0.0.0.0:8140"]
-    OWN["own spoke 'hub'<br/>6 places, private port 127.0.0.1:random"]
-    PAGES["pages relay<br/>127.0.0.1:18103"]
+    OWN["own spoke 'hub'<br/>places from spokd.json, private port 127.0.0.1:random"]
+    PAGES["page relay<br/>127.0.0.1:18103"]
     CS["Candlesourcd<br/>127.0.0.1:8120"]
     BT["Backtestd API :8102<br/>BACKTESTD_PEERS still 127.0.0.1:18102"]
     STATE["~/.spokd/hub<br/>jobs.json, memo.json, port"]
-    APP["Backtestd folder<br/>spokd.json, results"]
+    APP["app folder<br/>spokd.json, results"]
   end
-  subgraph M1["M1: spokd spoke"]
-    SPOKE["spoke<br/>8 places"]
+  subgraph SP["Each spoke: spokd spoke"]
+    SPOKE["spoke<br/>places = jobs at once"]
     CREL["candle relay<br/>127.0.0.1:18122"]
     JOB["job program<br/>backtestd-lbsave"]
-    PREL["page slots, 4 ready"]
+    PREL["page links, 4 ready"]
     BT2["Backtestd API 127.0.0.1:8102<br/>not started by Spokd"]
   end
   HUB -- "beacon UDP to 255.255.255.255:8141 every 2 s" --> SPOKE
@@ -137,8 +105,20 @@ flowchart LR
   PREL --> BT2
   HUB --- STATE
   HUB --- APP
-  BT -. "not wired: 18102 is not 18103" .-> PAGES
+  BT -.->|"not wired, 18102 is not 18103"| PAGES
 ```
+
+Ports and where they are set (`src/config.v`, all can be changed in `spokd.json`):
+
+| Port | Field | Who listens | What |
+|---|---|---|---|
+| 8140 TCP | `hub_port` | hub, 0.0.0.0 | every link of the spokes; commands only from 127.0.0.1 |
+| 8141 UDP | `find_port` | spoke, while it searches | the hub's signed beacon, sent to 255.255.255.255 and 127.0.0.1 |
+| 18122 TCP | `candles_port` | spoke, 127.0.0.1 | the job program asks candles here; bytes go to the hub, then to `candles_to` |
+| 127.0.0.1:8120 | `candles_to` | Candlesourcd on the hub | the hub's own jobs have `127.0.0.1:18122` in their environment replaced by this |
+| 18103 TCP | `pages_port` | hub, 127.0.0.1 | page requests, passed to the Mac with the fewest in progress (not used by Backtestd yet) |
+| 127.0.0.1:8102 | `pages_to` | the Backtestd API of a spoke | where a spoke's page links end |
+| random TCP | none | hub, 127.0.0.1 | the private port of the hub's own spoke, with a key made at each start |
 
 ## 4. One job, from `spokd run` to installed results
 
@@ -146,7 +126,7 @@ flowchart LR
 sequenceDiagram
   participant U as spokd run studies
   participant H as hub, main Mac
-  participant P as place on the M1
+  participant P as place on a spoke
   participant C as Candlesourcd 8120
   U->>H: user link, hello then run studies
   H->>H: ps check, refuses while farm.sh run or lb-nightly runs
@@ -182,11 +162,47 @@ sequenceDiagram
   end
 ```
 
-## 5. Source files
+## 5. Install and release
+
+```mermaid
+flowchart TD
+  SRC["src/ at a commit"] --> REL["tools/release.sh<br/>build with clang, check, SHA256SUMS"]
+  REL -- "force-push one commit" --> DIST["branch dist on GitHub<br/>spokd, SHA256SUMS, LICENSE-libgc.txt"]
+  CURL["curl install.sh | sh<br/>on a spoke Mac"] --> CHECK["install.sh<br/>Darwin, arm64, macOS 11+, not root, a terminal"]
+  CHECK -- "download over https" --> DIST
+  CHECK --> SUM["sha256 matches SHA256SUMS<br/>and spokd starts"]
+  SUM --> INST["spokd install<br/>join code, sudo password"]
+  INST --> LD["/Library/LaunchDaemons/com.spokd.spoke.plist<br/>spokd spoke as the user"]
+  HB["tools/build.sh on the main Mac"] --> IH["spokd install hub<br/>in the app folder, no sudo"]
+  IH --> LA["~/Library/LaunchAgents/com.spokd.hub.plist<br/>spokd hub --config absolute path"]
+```
+
+- **`tools/build.sh`**: `v -cc clang -o bin/spokd src/` with `MACOSX_DEPLOYMENT_TARGET=11.0`. clang links the garbage collector into
+  the program (the default tcc build would load `libgc.dylib` from the V folder of the Mac that built it). `SPOKD_OUT` changes the output.
+- **`tools/test.sh`**: `v test src/` (or the files given) with `VFLAGS="-cc clang"`, so the tests check what is shipped.
+- **`tools/release.sh [--dry-run]`**: builds into a temporary folder, checks that `spokd` is arm64, links only system libraries, is built
+  for at most the macOS of `MIN_MACOS` in `install.sh`, and holds no IP address other than loopback and broadcast; writes
+  `LICENSE-libgc.txt` (from `~/v/thirdparty/libgc`: it expects V installed in `~/v`) and `SHA256SUMS`; commits them in a temporary repository and force-pushes it as
+  `dist`. Refuses uncommitted changes in `src/` or `v.mod` unless dry (or `SPOKD_RELEASE_DIRTY=1`); `SPOKD_RELEASE_OUT=dir` also copies the
+  files there.
+- **`install.sh`**: refuses a non-macOS system, a Mac without an Apple chip, macOS below `MIN_MACOS` (11), root, and a run without a
+  terminal (it asks the code and the password on `/dev/tty`). Downloads `SHA256SUMS` and `spokd` from
+  `https://raw.githubusercontent.com/Tanguy-SALMON/spokd/dist` (https only), checks the sha256, checks that `spokd` starts (prints its
+  usage), then runs `spokd install` with the arguments given after `sh -s --`. `SPOKD_DIST_URL` replaces the address, for tests.
+- **`spokd install [--hub address] [--name name]`** (spoke): refuses root and a Mac with the hub service; asks the join code when
+  `~/.spokd/key` is missing; copies itself to `~/.spokd/bin/spokd`; writes the plist; then three sudo steps: install the plist
+  (root:wheel 644), `launchctl bootout system/com.spokd.spoke` (may fail), `launchctl bootstrap system` (retried for up to 10 s). The
+  daemon runs `spokd spoke` as the user with `HOME`, a fixed `PATH`, RunAtLoad and KeepAlive. Running it again replaces the install.
+- **`spokd install hub [--config path]`** (hub): refuses root and a Mac with the spoke daemon; loads the configuration and keeps its
+  absolute path; refuses a hub started by hand (one answers, but `launchctl print` gives the service no pid); creates the key; copies
+  itself to `~/.spokd/bin/spokd`; writes the LaunchAgent (working folder = the configuration's folder, `PATH` = the terminal's); then
+  `launchctl bootout gui/<uid>/com.spokd.hub` (may fail) and `launchctl bootstrap gui/<uid>` (retried). No sudo.
+
+## 6. Source files
 
 | File | What it does |
 |---|---|
-| `src/main.v` | the command line: `hub`, `spoke`, `run`, `status`, `stop`, `code`, `join`, `install`; signals; `~/.spokd` paths |
+| `src/main.v` | the command line: `hub`, `spoke`, `run`, `status`, `stop`, `code`, `join`, `install`, `install hub`; signals; `~/.spokd` paths |
 | `src/hub.v` | the hub: accept loops, `hello`, live/place/candles/page/user links, giving jobs, receiving results, `after`, saved state |
 | `src/spoke.v` | one spoke: find the hub, one `live` link, `alive` every second, reconnect, candle port, page slots, caffeinate |
 | `src/place.v` | the places of one Mac: ask, receive and hold the next job, run, ship results while the next runs |
@@ -199,20 +215,46 @@ sequenceDiagram
 | `src/config.v` | reads `spokd.json` (ports, places, kinds), `{id}` and `{dir}`, the key file `~/.spokd/key` |
 | `src/beacon.v` | the hub's signed UDP shout every 2 s, and the spoke's listener (clocks within 60 s) |
 | `src/view.v` | the text of `spokd status` |
-| `src/install.v` | `spokd install`: copies the program, writes the plist, three sudo steps (the hub's LaunchAgent is being added) |
-| `src/*_test.v` | one test file per source file (`tools/test.sh`) |
-| `tools/build.sh`, `tools/test.sh` | `v -o bin/spokd src/` (default mode), `v test src/` |
+| `src/install.v` | `spokd install` (LaunchDaemon, three sudo steps) and `spokd install hub` (LaunchAgent, two launchctl steps); plists and steps are pure functions |
+| `src/*_test.v` | one test file per source file (`tools/test.sh`); `main_test.v` runs the real program with a fake sudo and launchctl |
+| `install.sh` | the one-line installer of a spoke (section 5) |
+| `tools/build.sh`, `tools/test.sh`, `tools/release.sh` | build with clang, test with clang, publish the `dist` branch (section 5) |
 
-## 6. Folders and files on each Mac
+## 7. The configuration, spokd.json
+
+The hub reads it at start (`spokd hub --config path`, default `./spokd.json`); its folder is the root of the work, and every path in it
+is relative to that folder. An unknown or missing field is an error that names it. Top-level fields: the ports of section 3, `places`
+(required) and `kinds` (required). A kind has `run`, `needs` and `results` (required), and `list`, `build`, `dir`, `env`, `after`;
+`{id}` and `{dir}` are filled per job. Backtestd's file has one kind, `studies`:
+
+| Field | Backtestd's value (summary) |
+|---|---|
+| `build` | `backend/tools/spokd_list.sh build`: builds `backend/bin/backtestd-lbsave` with clang (macOS 11 target) when a source is newer |
+| `list` | `backend/tools/spokd_list.sh studies`: the out-of-date study ids |
+| `dir` | `backend/tools/leaderboard_save.sh --dir {id}` |
+| `run` | `cd backend && nice -n 10 bin/backtestd-lbsave leaderboard-save {id} ../{dir}` |
+| `env` | `CANDLESOURCD_URL=http://127.0.0.1:18122`, `BACKTESTD_CACHE_DIR=data/cache` |
+| `needs` | `backend/bin/backtestd-lbsave` |
+| `results` | `{dir}/leaderboard`, `{dir}/by-symbol` |
+| `after` | `cd backend && bin/backtestd-lbsave survivors-best {id}` (on the hub, one at a time) |
+
+**Places** (jobs at once): for a spoke, its `--places`, else its entry in `places` (by the name `spokd status` shows), else one per
+core; for the hub, `places.hub`, else one per core. Backtestd sets `"places": { "hub": 6, "m1": 6 }`. The hub reads the file only at
+start: after an edit, `spokd install hub` again (or restart a hub run by hand).
+
+## 8. Folders and files on each Mac
 
 Main Mac (hub):
 
 | Path | What |
 |---|---|
-| `~/CompilePlayGround/Spokd/bin/spokd` | the program, built by `tools/build.sh` |
-| `~/CompilePlayGround/Backtestd/spokd.json` | the configuration; its folder is the root of the work |
-| `~/CompilePlayGround/Backtestd/.spokd-sha.json` | sha256 cache of the needed files (ignored by git) |
-| `~/.spokd/key` | the shared key, mode 600 (never print it) |
+| `<Spokd folder>/bin/spokd` | the program, built by `tools/build.sh` |
+| `~/.spokd/bin/spokd` | the installed copy, run by the LaunchAgent |
+| `~/Library/LaunchAgents/com.spokd.hub.plist` | runs `spokd hub --config <absolute path>` from the login on, KeepAlive |
+| `~/.spokd/logs/hub.log` | the hub service's own output |
+| `<app folder>/spokd.json` | the configuration; its folder is the root of the work |
+| `<app folder>/.spokd-sha.json` | sha256 cache of the needed files |
+| `~/.spokd/key` | the shared key, mode 600 (never print it, except with `spokd code`) |
 | `~/.spokd/hub/port` | the port of the running hub, read by `run`, `status`, `stop` |
 | `~/.spokd/hub/jobs.json`, `memo.json` | the list, usual durations, paused flag, `after` still to run |
 | `~/.spokd/hub/logs/` | output of `build`, `list`, `dir-<n>`, `after` (`.out`, `.err`) |
@@ -220,7 +262,7 @@ Main Mac (hub):
 | `~/.spokd/logs/hub/` | one log per job run by the hub's own places, `<id>-<attempt>.log` |
 | `~/.spokd/tmp/hub/` | temporary folder of the hub's own spoke |
 
-M1 (spoke):
+Spoke:
 
 | Path | What |
 |---|---|
@@ -232,64 +274,47 @@ M1 (spoke):
 | `~/.spokd/logs/spoke.log` | the spoke's own output under launchd |
 | `/Library/LaunchDaemons/com.spokd.spoke.plist` | starts `spokd spoke` as the user, RunAtLoad, KeepAlive |
 
-`<name>` is the Mac's host name without the domain, or `--name`.
+`<name>` is the Mac's host name without the domain, or `--name`; `hub`, `spoke.log` and `hub.log` are refused as names.
 
-## 7. Install and daily commands
+## 9. Commands
 
-Build and test, on the main Mac:
+| Command | Where | What |
+|---|---|---|
+| `spokd install hub [--config path]` | hub, once | the hub as a LaunchAgent of the user (section 5) |
+| `spokd install [--hub address] [--name name]` | spoke, once | the spoke as a LaunchDaemon (section 5); usually through `install.sh` |
+| `spokd hub [--config path]` | hub | the hub in a terminal, until Ctrl-C (refused when a hub already answers) |
+| `spokd spoke [--hub address] [--name name] [--places n]` | spoke | a spoke in a terminal; needs the key first |
+| `spokd code` | hub | prints the join code (creates the key when missing) |
+| `spokd join <code>` | spoke | stores the code; refuses to replace another one |
+| `spokd run <kind> [id ...]` | hub | build, list and share the work, or only those ids; also ends a stop |
+| `spokd status` | hub | live screen every second; printed once when not a terminal |
+| `spokd stop` | hub | stops every program on every Mac; the jobs wait for the next `run` |
 
-```
-cd ~/CompilePlayGround/Spokd
-tools/build.sh            # bin/spokd
-tools/test.sh             # every src/*_test.v
-```
+Remove a spoke: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist`.
+Remove the hub service: `launchctl bootout gui/$(id -u)/com.spokd.hub`, then `rm ~/Library/LaunchAgents/com.spokd.hub.plist`.
 
-Start the hub (in the Backtestd folder, or give the file):
+## 10. What does not work yet, or was not tested
 
-```
-spokd hub --config ~/CompilePlayGround/Backtestd/spokd.json
-spokd code                # the join code for a new Mac (keep it private)
-```
-
-Add the M1, once, as its normal user (not `sudo`):
-
-```
-./spokd install [--hub address] [--name name]    # asks the code if missing, then sudo asks the password
-```
-
-Without `install`: `spokd join <code>` then `spokd spoke [--hub address] [--name name] [--places n]`.
-Remove: `sudo launchctl bootout system/com.spokd.spoke` then `sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist`.
-
-Daily, on the main Mac:
-
-| Command | What |
-|---|---|
-| `spokd run studies` | build, list the out-of-date studies, share them; also ends a stop |
-| `spokd run studies <id> ...` | only those ids |
-| `spokd status` | live screen every second; printed once when not a terminal |
-| `spokd stop` | stops every program on every Mac; the jobs wait for the next `run` |
-
-The hub's `places` come from `spokd.json`: `hub` 6, `m1` 8 (otherwise one per core).
-
-## 8. What does not work yet, or was not tested
-
+- **No real install through `curl` on a second Mac has been done yet.** `install.sh`, `spokd install` and `spokd install hub` are
+  tested with fake `sudo` and `launchctl` (`src/main_test.v`, `src/install_test.v`), and the `dist` branch exists, but no fresh Mac has
+  run the one-line install.
 - **Pages are not shared.** The hub listens on 127.0.0.1:18103, but Backtestd's `start.sh` still sets
-  `BACKTESTD_PEERS=http://127.0.0.1:18102` (the old ssh tunnel), and nothing starts a Backtestd API on the M1, so a page
-  link there finds no 127.0.0.1:8102.
-- **The program is not standalone.** `bin/spokd` links `@rpath/libgc.dylib` with rpath `/Users/admin/v/thirdparty/tcc/lib`. A Mac
-  without V at that path cannot start it, despite "needs no V" in SPOKD.md.
+  `BACKTESTD_PEERS=http://127.0.0.1:18102` (the old ssh tunnel), and nothing starts a Backtestd API on a spoke, so a page link there
+  finds no 127.0.0.1:8102.
 - **`spokd run all`, `run pick`, `run growth` do not exist.** `run` takes a kind of `spokd.json`, which has only `studies`; any other
   word is refused with "unknown kind".
-- **`spokd install hub`** (a LaunchAgent for the hub) is half written at the time of this check (2026-12-24 11:20):
-  `src/install.v` already has its label `com.spokd.hub`, its plist path `~/Library/LaunchAgents/com.spokd.hub.plist`, its log
-  name `hub.log`, and makes `spokd install` refuse a Mac that has that plist; but the plist text and the launchctl steps are not
-  written yet, and `src/main.v` does not accept `install hub` (`--config` is refused as an unknown option). Until it lands, the hub
-  runs only when started by hand.
-- **A restart of the main Mac is untested**: the saved list (`jobs.json`, `memo.json`) is meant to let the next `spokd hub` continue,
-  but no real restart was tried. A restart of the M1 with FileVault waits for the password before the LaunchDaemon runs.
-- **Clocks** of the two Macs must be within 60 s, or the beacon is ignored (`--hub address` avoids the beacon).
+- **A restart of the main Mac is untested**: the saved list (`jobs.json`, `memo.json`) is meant to let the next hub continue, but no real
+  restart was tried. A restart of a spoke with FileVault waits for the password before the LaunchDaemon runs.
+- **The hub service runs only while its user is logged in** (a LaunchAgent), and keeps the `PATH` of the terminal that installed it.
+- **The installs do not add `~/.spokd/bin` to `PATH`.**
+- **Hub and spokes must run the same build**: an unknown event closes the connection. A new release reaches a spoke only when its
+  install is run again.
+- **Clocks** of the Macs must be within 60 s, or the beacon is ignored (`--hub address` avoids the beacon).
 - **Messages are signed, not encrypted**: someone on the network can read candles and results, not change them.
 
-Docs that differ from the code (the code wins): SPOKD.md says the pages port is 18102 (code: `pages_port` 18103) and that
-`Backtestd/backend/spokd` links to Spokd (that link does not exist); PLAN.md puts the spoke folder at `~/.spokd/work/<app folder name>`
-(code: `~/.spokd/work`).
+Docs that differ from the code (the code wins):
+
+- SPOKD.md says the pages port is 18102 (code: `pages_port` 18103) and that `Backtestd/backend/spokd` links to Spokd (that link does
+  not exist); its "Add a Mac" still says to copy the program by hand (now: `install.sh`).
+- PLAN.md puts the spoke folder at `~/.spokd/work/<app folder name>` (code: `~/.spokd/work`).
+- The header comment of `install.sh` says "macOS 15 or later"; the check is `MIN_MACOS=11`, and `tools/build.sh` targets 11.0.

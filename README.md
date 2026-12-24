@@ -1,14 +1,241 @@
 # Spokd
 
-One hub, many spokes: several Macs share the long calculations and the pages of Backtestd.
+**One hub, many spokes: your Macs on the same network share one app's long calculations.**
 
-A V program with its own git repository, like Tradecore, built on the principles of [cote](https://github.com/dashersw/cote) (MIT).
+## What it does
 
-Status, 2026-12-23: being built. What it does, how it works and the plan: [SPOKD.md](SPOKD.md).
+You have one main Mac (the **hub**) and one or more other Macs (the **spokes**). The hub keeps the list of work, the data and the
+results. A spoke finds the hub on the local network by itself, receives the program and the files a job needs, runs the job, and
+sends the results back. The hub works too, as a spoke of its own, so a run goes on even when no other Mac is there.
 
-Add a spoke Mac: copy the program to it and run `./spokd install [--hub address] [--name name]` once, as its normal user; it starts
-with the Mac, again when it stops, and keeps the Mac awake on the power adapter ([SPOKD.md](SPOKD.md) section 1).
+You type `spokd run studies` on the hub and watch `spokd status`. The longest jobs go first, each spoke holds its next job ready
+so it never waits, and only files that changed travel (by sha256). If a spoke disappears, its jobs go back on the list and another
+Mac takes them. `spokd stop` stops every program on every Mac; the next `spokd run` goes on from there.
 
-On the main Mac: `spokd install hub [--config path]` once, as its normal user, in the folder of the app; the hub then runs as a service
-of that user (a LaunchAgent: from the login on, again when it stops) instead of in a terminal ([SPOKD.md](SPOKD.md) section 1, "The hub
-as a service"). One Mac has one of the two installs.
+What the work is comes from one JSON file in the app's folder, `spokd.json` (how to build the program, list the jobs, run one job,
+which files it needs and which results come back). Spokd was written for [Backtestd](ARCHITECTURE.md#7-the-configuration-spokdjson);
+its only kind of work today is `studies`.
+
+## Quick start
+
+### The hub (the main Mac, once)
+
+You need V 0.5.x and clang (Xcode Command Line Tools) to build it.
+
+```sh
+git clone https://github.com/Tanguy-SALMON/spokd.git
+cd spokd
+tools/build.sh                         # builds bin/spokd
+cd <the app folder>                    # the folder that holds spokd.json
+<the spokd folder>/bin/spokd install hub
+```
+
+`spokd install hub` runs as your normal user, with no `sudo`. It checks `./spokd.json` (or `--config path`), creates the shared key,
+copies the program to `~/.spokd/bin/spokd` and installs a per-user LaunchAgent (`~/Library/LaunchAgents/com.spokd.hub.plist`): the
+hub starts at your login and again whenever it stops. Its log is `~/.spokd/logs/hub.log`. macOS may ask once whether spokd may find
+devices on the local network: allow it, or the spokes cannot reach the hub.
+
+The commands below call `spokd`; the installs do not change your `PATH`, so either use `~/.spokd/bin/spokd` or add
+`export PATH="$HOME/.spokd/bin:$PATH"` to `~/.zshrc`.
+
+Show the join code for the other Macs (keep it private, like a password):
+
+```sh
+spokd code
+```
+
+### A spoke (each other Mac, once)
+
+In Terminal, as the normal user of that Mac (not `sudo`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh
+```
+
+It downloads `spokd` and `SHA256SUMS` from the `dist` branch, checks the checksum, then runs `spokd install`, which asks for:
+
+1. the **join code** (from `spokd code` on the hub; it is never printed back), and
+2. the **Mac's password** (asked by `sudo`, never read or kept by spokd).
+
+It copies the program to `~/.spokd/bin/spokd` and installs a LaunchDaemon (`/Library/LaunchDaemons/com.spokd.spoke.plist`) that runs
+`spokd spoke` as you, at every start of the Mac and again whenever it stops. While it runs, the Mac does not sleep on the power adapter
+(`caffeinate -s`). Its log is `~/.spokd/logs/spoke.log`. A spoke needs no V, no git, no source code and no ssh.
+
+Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh -s -- --name m1
+curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh -s -- --hub <hub address>   # when the broadcast does not reach this Mac
+```
+
+The spoke's name is the Mac's host name without the domain, or `--name`. **Choose how many jobs it runs at once** by adding that name,
+as `spokd status` shows it, to `places` in the app's `spokd.json`:
+
+```json
+"places": { "hub": 6, "m1": 6 }
+```
+
+Without an entry, a spoke runs one job per core. The hub reads `spokd.json` when it starts: after an edit, run `spokd install hub` again
+in the app folder (it replaces the service; unfinished jobs go back on the list).
+
+## Daily commands (on the hub)
+
+| Command | What it does |
+|---|---|
+| `spokd run studies` | builds the program, lists the jobs that are out of date and shares them; also goes on after a stop |
+| `spokd run studies <id> ...` | only those jobs |
+| `spokd status` | live screen, every second: each Mac, its jobs, what is left, what failed and why |
+| `spokd stop` | stops every program on every Mac; the jobs wait for the next `run` |
+| `spokd code` | the join code for a new Mac |
+
+Remove a spoke: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist`.
+Remove the hub service: `launchctl bootout gui/$(id -u)/com.spokd.hub`, then `rm ~/Library/LaunchAgents/com.spokd.hub.plist`.
+A Mac has one of the two installs, never both.
+
+## Architecture
+
+```mermaid
+mindmap
+  Spokd
+    Hub on the main Mac
+      list of work, longest first
+      its own spoke named hub
+      installs results then runs after
+      per-user LaunchAgent
+    Spokes on the other Macs
+      find the hub by a signed beacon
+      places run the jobs
+      next job held ready
+      LaunchDaemon, keeps the Mac awake
+    Network
+      beacon UDP 8141 every 2 s
+      hub TCP 8140, spokes dial in
+      candle relay 18122 on each spoke
+      page relay 18103, not wired yet
+    Security
+      shared 32 byte key
+      HMAC handshake
+      every message signed, not encrypted
+    Files
+      sha256, only missing files travel
+      pieces of 1 MB
+      checked first, then installed
+    Failures
+      lost spoke, jobs back on the list
+      failed on a spoke, retried once on the hub
+```
+
+```mermaid
+flowchart LR
+  subgraph HUBMAC["Main Mac"]
+    CLI["spokd run / status / stop<br/>127.0.0.1 only"]
+    HUB["spokd hub<br/>TCP 0.0.0.0:8140"]
+    OWN["own spoke 'hub'<br/>private port on 127.0.0.1"]
+    PAGES["page relay<br/>127.0.0.1:18103"]
+    CS["Candlesourcd<br/>127.0.0.1:8120"]
+    APP["app folder<br/>spokd.json, results"]
+  end
+  subgraph SPOKEMAC["Each spoke Mac"]
+    SPOKE["spokd spoke<br/>places = jobs at once"]
+    JOB["job program"]
+    CREL["candle relay<br/>127.0.0.1:18122"]
+    PREL["page links, 4 ready"]
+  end
+  HUB -- "beacon, UDP broadcast to port 8141, every 2 s" --> SPOKE
+  SPOKE -- "live, place, candles and page links to 8140" --> HUB
+  CLI -- "user link" --> HUB
+  OWN -- "live and place links" --> HUB
+  HUB --- APP
+  JOB -- "CANDLESOURCD_URL" --> CREL
+  CREL -- "candles link" --> HUB
+  HUB -- "bytes piped" --> CS
+  PAGES -.->|"not used by the app yet"| PREL
+```
+
+Arrows go from the side that opens the connection. A spoke opens no TCP port to the network (its relays listen on 127.0.0.1); while it
+looks for the hub it listens for the beacon on UDP 8141, not at all when started with `--hub`.
+
+```mermaid
+sequenceDiagram
+  participant U as spokd run studies
+  participant H as hub
+  participant P as place on a spoke
+  U->>H: run studies
+  H->>H: build, then list the jobs, longest first
+  H-->>U: number of jobs added
+  P->>H: ready
+  H->>P: job with its command, environment, needs and results
+  P->>H: want, for each file it lacks
+  H->>P: pieces of 1 MB
+  P->>H: started
+  P->>H: ready for the next job, held while this one runs
+  P->>H: done, with the sha256 of each result
+  H->>P: want, only results that differ
+  P->>H: pieces
+  H->>H: check every sha256, install into the app folder, run after
+  alt spoke silent 10 s or cut
+    H->>H: its jobs go back on the list
+  end
+```
+
+Details (every file, link, timeout and folder): [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Security, in plain words
+
+- The hub and its spokes share one secret: a 32-byte key in `~/.spokd/key` (mode 600). `spokd code` shows it on the hub, `spokd install`
+  (or `spokd join`) stores it on a spoke. Whoever has it can join your hub, and **a spoke runs the commands the hub sends it, as its
+  user**: treat the code like a password.
+- Every connection starts with a handshake that proves both sides have the key (HMAC-SHA256), and every message after it is signed.
+  A message that was changed on the way is refused.
+- Messages are **signed, not encrypted**: someone on your network can read the data and the results, but not change them.
+- The beacon the hub sends is signed and dated; a spoke ignores one older than 60 s.
+- Received files are checked (sha256) in a temporary folder before they replace anything, and no path may leave the work folder.
+- The hub accepts commands (`run`, `status`, `stop`) only from its own Mac (127.0.0.1). A spoke dials the hub and opens no TCP port
+  to the network; it only listens for the signed beacon on UDP 8141 while it looks for the hub.
+- Nothing asks for or stores the Mac's password: `sudo` asks for it itself, once, during a spoke install.
+
+## Requirements
+
+- A Mac with an Apple chip (arm64) for each spoke; `install.sh` refuses others.
+- macOS 11 or later (`MIN_MACOS=11` in `install.sh`; `tools/build.sh` targets macOS 11.0).
+- Hub: V 0.5.x and clang to build; whatever the app's own commands need (for Backtestd, V for its `build` step).
+- Spoke: nothing more. `spokd` and the job program are built with clang, which links the garbage collector into the program, so
+  neither needs V or `libgc.dylib` on the spoke.
+- The Macs on one local network (or `--hub address`), with clocks within 60 s of each other.
+
+## Publishing a new build
+
+```sh
+tools/release.sh --dry-run   # build and check, no push
+tools/release.sh             # build, check, push
+```
+
+`tools/release.sh` builds `spokd` with `tools/build.sh`, checks it (arm64, no library outside the system, built for the macOS version
+`install.sh` checks, no IP address inside), writes `SHA256SUMS` and `LICENSE-libgc.txt`, and force-pushes them as one fresh commit on
+the `dist` branch, which is what `install.sh` downloads. It refuses uncommitted changes in `src/` (except in a dry run, or with
+`SPOKD_RELEASE_DIRTY=1`). Hub and spokes must run the same build: rebuild the hub, run `spokd install hub` again, and run the
+install command again on every spoke.
+
+Tests: `tools/test.sh` (every `src/*_test.v`, built with clang like the program).
+
+## Current limits
+
+- **No real install through `curl` on a second Mac has been done yet.** The installer, the spoke install and the hub install are
+  tested with fake `sudo` and `launchctl`, not on a fresh Mac.
+- **Pages are not shared.** The hub's page relay (127.0.0.1:18103) runs, but the app does not send requests to it yet, and nothing
+  starts the app's API on a spoke.
+- One kind of work in Backtestd's `spokd.json`: `studies`. `spokd run` with another word is refused ("unknown kind").
+- A restart of the main Mac is untested: the saved list is meant to let the hub continue, but no real restart was tried. A spoke Mac
+  with FileVault waits for its password after a restart before the LaunchDaemon runs.
+- The hub service runs only while its user is logged in (a LaunchAgent). It keeps the `PATH` of the terminal that installed it:
+  install again after the `PATH` changes.
+- Clocks must agree within 60 s, or the beacon is ignored (`--hub address` avoids the beacon).
+- Messages are signed, not encrypted.
+
+## Licence
+
+Spokd is written in [V](https://vlang.io) and follows the design of [cote](https://github.com/dashersw/cote) (MIT); its licence is in
+[NOTICE](NOTICE). `v.mod` declares Spokd itself MIT. The published `spokd` contains BDWGC (the garbage collector shipped with V),
+whose licence is published next to it on the `dist` branch as `LICENSE-libgc.txt`.
+
+More: [ARCHITECTURE.md](ARCHITECTURE.md) (how it works), [SPOKD.md](SPOKD.md) (what it is for), [PLAN.md](PLAN.md) (how it was planned).
