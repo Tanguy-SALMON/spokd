@@ -45,6 +45,13 @@ it next to the usual time of the job and sends it with the next offer. A job nev
 - macOS frees the memory of an ended process itself. File cache stays: macOS gives it back when asked, and emptying it
   (`purge`) needs root.
 
+## freemem after every job (asked 2026-12-24)
+
+- `spokd.json`: `"cleanup": "zsh -c 'source ~/.zsh/freemem.zsh; freemem --calc'"`, sent to the spokes. Never run on the hub.
+- A spoke runs it after each job ends, in the background, one at a time (a job ending while it runs does not queue a second).
+- It has no password, so it does the user steps only; the admin steps (system services, Spotlight) stay as last set.
+- It quits the apps open on that Mac, also while someone is using it. A Mac without the file runs nothing and says so once.
+
 ## Checks
 
 Unit tests of the choice (priority order, each hold reason, the stall rule, a spoke of an older version that sends no
