@@ -47,6 +47,39 @@ fn test_config_defaults_and_root() {
 	assert k.results == ['{dir}/r']
 	assert k.list == '' && k.build == '' && k.dir == '' && k.after == ''
 	assert k.env.len == 0
+	assert c.serve.run == '' && c.serve.needs.len == 0, 'no "serve": no program to serve'
+}
+
+// test_config_serve: the optional "serve" holds build, needs and run only; run and needs are required.
+fn test_config_serve() {
+	p := config_test_write('serve', config_test_min.all_before_last('}') +
+		',"serve":{"build":"make","needs":["bin/app"],"run":"exec bin/app"}}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	c := config_load(p)!
+	assert c.serve == Kind{
+		build: 'make'
+		needs: ['bin/app']
+		run:   'exec bin/app'
+	}
+	for bad, why in {
+		'"serve":{"needs":["a"],"run":"x","env":{}}': 'unknown field "serve.env"'
+		'"serve":{"needs":["a"]}':                    'missing field "serve.run"'
+		'"serve":{"run":"x"}':                        'missing field "serve.needs"'
+		'"serve":{"needs":["a"],"run":""}':           '"serve.run" is empty'
+		'"serve":"x"':                                '"serve" must be an object'
+		'"serve":{"needs":"a","run":"x"}':            '"serve.needs" must be an array of strings'
+	} {
+		q := config_test_write('serve-bad', config_test_min.all_before_last('}') + ',' + bad + '}')
+		config_load(q) or {
+			assert err.msg().contains(why), err.msg()
+			os.rmdir_all(os.dir(q)) or {}
+			continue
+		}
+		os.rmdir_all(os.dir(q)) or {}
+		assert false, 'accepted: ${bad}'
+	}
 }
 
 fn test_config_missing_field_is_named() {
@@ -143,7 +176,7 @@ fn test_config_real_file() {
 	assert c.hub_port == 8140 && c.find_port == 8141
 	assert c.candles_port == 18122 && c.candles_to == '127.0.0.1:8120'
 	assert c.pages_port == 18103 && c.pages_to == '127.0.0.1:8102'
-	assert c.places['hub'] == 6 && c.places['m1'] == 8
+	assert c.places['hub'] == 6 && c.places['m1'] == 6
 	k := c.kinds['studies']
 	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18122'
 	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back
@@ -157,6 +190,15 @@ fn test_config_real_file() {
 	assert k.needs.len > 0
 	for n in k.needs {
 		assert os.exists(os.join_path(c.root, n)), 'needs: ${n} does not exist'
+	}
+	// the API each spoke serves (when the file has it): what it reads must exist too, and it never offloads again
+	if c.serve.run != '' {
+		assert c.serve.run.contains('BACKTESTD_PEERS= ')
+		assert c.serve.run.contains('CANDLESOURCD_URL=http://127.0.0.1:${c.candles_port}')
+		assert c.serve.run.contains('BACKTESTD_PORT=${c.pages_to.all_after_last(':')}')
+		for n in c.serve.needs {
+			assert os.exists(os.join_path(c.root, n)), 'serve.needs: ${n} does not exist'
+		}
 	}
 }
 

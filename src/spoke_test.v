@@ -116,6 +116,12 @@ fn (mut h ShHub) serve(l &Link) {
 		h.pages.offer(hello.name, l)
 		return
 	}
+	if hello.use == 'serve' { // a program that only waits; sh_follow answers at pages_to while it runs
+		lk.emit(Msg{ ev: 'serve', body: json2.encode(ServeSpec{ run: 'echo \$\$ >> pids; exec sleep 600' }) }) or {}
+		for {
+			lk.next(0) or { return }
+		}
+	}
 	if hello.use == 'candles' {
 		mut c := net.dial_tcp(web) or {
 			lk.close()
@@ -511,19 +517,47 @@ fn sh_listen() !(&net.TcpListener, int) {
 	return ln, int(ln.addr()!.port()!)
 }
 
+// sh_follow stands for the served program at 127.0.0.1:port (answers `name:<request>`): its listener is open only while the
+// program whose pid is last in the file `pids` runs, as the program's own would be, until `stop` is closed. The spoke starts
+// nothing while another program holds the address (serve.v), so a listener open all along would keep it from starting.
+fn sh_follow(pids string, port int, name string, stop chan bool) {
+	mut ln := &net.TcpListener(unsafe { nil })
+	for !stop.closed {
+		text := os.read_file(pids) or { '' }
+		lines := text.split_into_lines().filter(it != '')
+		pid := if lines.len > 0 { lines.last().int() } else { 0 }
+		alive := pid > 0 && C.kill(pid, 0) == 0
+		if alive && isnil(ln) {
+			ln = net.listen_tcp(.ip, '127.0.0.1:${port}') or { unsafe { nil } }
+			if !isnil(ln) {
+				spawn sh_web(mut ln, name)
+			}
+		} else if !alive && !isnil(ln) {
+			ln.close() or {}
+			ln = unsafe { nil }
+		}
+		time.sleep(20 * time.millisecond)
+	}
+	if !isnil(ln) {
+		ln.close() or {}
+	}
+}
+
 fn test_spoke_candles_and_pages_go_through_also_after_a_restart_of_the_hub() {
 	mut r := sh_rig('relay')!
 	mut h := r.hub
 	mut source, source_port := sh_listen()!
 	mut app, app_port := sh_listen()!
+	app.close()!
+	app_stop := chan bool{}
+	app_follow := spawn sh_follow(os.join_path(r.dir, 'root', 'pids'), app_port, 'page', app_stop)
 	spawn sh_web(mut source, 'candles')
-	spawn sh_web(mut app, 'page')
 	mut free, candles_port := sh_listen()!
 	free.close()!
 	mut pages := h.pages.serve(0)!
 	pages_port := int(pages.addr()!.port()!)
 	h.web = '127.0.0.1:${source_port}'
-	r.begin(1, SpokeCfg{ candles_port: candles_port, pages_to: '127.0.0.1:${app_port}' })
+	r.begin(1, SpokeCfg{ candles_port: candles_port, pages_to: '127.0.0.1:${app_port}', serve: true })
 	assert sh_wait(5, fn [mut h] () bool {
 		return h.uses('page') == 4
 	})
@@ -552,7 +586,8 @@ fn test_spoke_candles_and_pages_go_through_also_after_a_restart_of_the_hub() {
 	h.pages.gone('m1')
 	pages.close()!
 	source.close()!
-	app.close()!
+	app_stop.close()
+	app_follow.wait()
 	assert sh_ask(candles_port, 'x') == 'no listener'
 }
 
@@ -601,15 +636,20 @@ fn test_spoke_a_silent_hub_leaves_no_thread_and_no_descriptor() {
 		round := s.begin(addr)
 		mut live := link_dial(addr, spoke_test_key)!
 		mut sp := s
-		relay_page(fn [mut sp, round] () !&Link {
-			return sp.dial_page(round)
+		sp.mu.lock()
+		sp.pages_seq++
+		set := sp.pages_seq
+		sp.pages = set
+		sp.mu.unlock()
+		relay_page(fn [mut sp, round, set] () !&Link {
+			return sp.dial_page(round, set)
 		}, '127.0.0.1:9')
 		assert sh_wait(3, fn [mut sp] () bool {
 			sp.mu.lock()
 			defer {
 				sp.mu.unlock()
 			}
-			return sp.links.len == 4
+			return sp.pagel.len == 4
 		})
 		s.over(mut live) // the hub said nothing and closed nothing
 		assert s.dial('candles', round) or { &Link(unsafe { nil }) } == unsafe { nil }

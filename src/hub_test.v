@@ -886,9 +886,8 @@ fn ht_port() int {
 
 fn test_hub_candles_pages_and_beacon() {
 	mut candles := net.listen_tcp(.ip, '127.0.0.1:0')!
-	mut web := net.listen_tcp(.ip, '127.0.0.1:0')!
+	web_port := ht_port() // the test answers there for the served program, once it runs: the spoke starts nothing at a taken address
 	ec := spawn ht_echo(mut candles, 1, 'candles')
-	ew := spawn ht_echo(mut web, 1, 'page')
 	port := ht_port()
 	mut r := ht_rig('relay', 1, {
 		'jobs': Kind{
@@ -907,10 +906,14 @@ fn test_hub_candles_pages_and_beacon() {
 		find_port:    ht_port()
 		candles_port: port
 		candles_to:   '127.0.0.1:${candles.addr()!.port()!}'
-		pages_to:     '127.0.0.1:${web.addr()!.port()!}'
+		pages_to:     '127.0.0.1:${web_port}'
 		places:       {
 			'hub': 1
 			'a':   2
+		}
+		serve:        Kind{
+			needs: ['bin']
+			run:   'touch started; exec sleep 600'
 		}
 	}
 	r.start()!
@@ -926,6 +929,11 @@ fn test_hub_candles_pages_and_beacon() {
 	r.spokes << HtSpoke{stop, spawn spoke_run('a', fn [addr] () !string {
 		return addr
 	}, hub_test_key, '${r.dir}/a', 0, stop)}
+	assert ht_wait(5, fn [r] () bool {
+		return os.exists('${r.dir}/a/started')
+	}), 'the served program runs on the spoke'
+	mut web := net.listen_tcp(.ip, '127.0.0.1:${web_port}')!
+	ew := spawn ht_echo(mut web, 2, 'page') // the spoke first checks that its program answers (serve.v)
 	mut h := r.hub
 	assert ht_wait(5, fn [mut h] () bool {
 		h.mu.lock()
@@ -935,7 +943,7 @@ fn test_hub_candles_pages_and_beacon() {
 		return h.used.len == 4
 	})
 	assert h.view().macs.map(it.places) == [1, 2], 'the hub, and a with its entry'
-	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3}, 'asked for on the spoke'
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3, true}, 'asked for on the spoke'
 	assert h.spoke_cfg(PlaceHello{ name: 'b', cores: 8 }, false).places == 8, 'no entry: its cores'
 	assert ht_ask(port, 'NVDA')! == 'candles NVDA'
 	assert ht_ask(r.cfg.pages_port, 'board')! == 'page board'

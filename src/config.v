@@ -33,6 +33,7 @@ pub:
 	pages_to     string
 	places       map[string]int
 	kinds        map[string]Kind
+	serve        Kind // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
 }
 
 const config_default_hub_port = 8140 // spokd hub: where the spokes connect (TCP)
@@ -43,7 +44,8 @@ const config_default_pages_port = 18103 // on the hub: the relay of page request
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
 
 const config_top_fields = ['hub_port', 'find_port', 'candles_port', 'candles_to', 'pages_port',
-	'pages_to', 'places', 'kinds']! // the only fields of the file
+	'pages_to', 'places', 'kinds', 'serve']! // the only fields of the file
+const config_serve_fields = ['build', 'needs', 'run']! // the only fields of "serve", each with its meaning in a kind
 const config_kind_fields = ['list', 'build', 'dir', 'run', 'env', 'needs', 'results', 'after']! // the only fields of a kind
 const config_kind_required = ['run', 'needs', 'results']! // a job cannot run without them; the others may be left out (= none)
 
@@ -81,6 +83,10 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 	for name, v in km {
 		kinds[name] = config_kind(config_object(v, 'kinds.${name}')!, name)!
 	}
+	mut serve := Kind{}
+	if sv := m['serve'] {
+		serve = config_serve(config_object(sv, 'serve')!)!
+	}
 	return Config{
 		root:         root
 		hub_port:     config_port(m, 'hub_port', config_default_hub_port)!
@@ -91,7 +97,28 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 		pages_to:     config_str(m, 'pages_to', config_default_pages_to)!
 		places:       places
 		kinds:        kinds
+		serve:        serve
 	}
+}
+
+// config_serve: the optional top-level "serve", the one program every spoke keeps running (serve.v). Its fields mean what they
+// mean in a kind: build (on the hub), needs (sent to the spoke), run (in the root of the spoke); run and needs are required.
+fn config_serve(m map[string]json2.Any) !Kind {
+	config_check_fields(m, config_serve_fields[..], 'serve')!
+	for req in ['run', 'needs'] {
+		if req !in m {
+			return error('missing field "serve.${req}"')
+		}
+	}
+	k := Kind{
+		build: config_str(m, 'build', '')!
+		run:   config_str(m, 'run', '')!
+		needs: config_strings(m['needs'] or { json2.null }, 'serve.needs')!
+	}
+	if k.run == '' {
+		return error('"serve.run" is empty')
+	}
+	return k
 }
 
 // config_kind: one entry of "kinds".

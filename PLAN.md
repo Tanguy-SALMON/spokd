@@ -21,6 +21,7 @@ One task = one file + its test. A phase starts when every test of the phase befo
 | 6 | Commands: `spokd install` (a spoke starts with the Mac, restarts, stays awake) | `install.v` | the plist passes `plutil -lint`; the sudo commands as text; the real program with a fake sudo; caffeinate ends with a spoke killed with -9 |
 | 6 | Commands: `spokd install hub` (the hub as a service of the user, no sudo) | `install.v` | the plist passes `plutil -lint`; the launchctl commands as text; the real program with a fake launchctl: a hub started by hand refused, the service reinstalled, the key never printed; each install refused on the Mac of the other |
 | 6 | pick, growth, clean up | later | as in SPOKD.md, steps 4 and 5 |
+| 7 | Pages: the API runs on the spoke (`serve` in the configuration) | `serve.v` | the program runs on the spoke with the files of the hub; no page Link before it answers; again 5 s after it ends and at once when its files change, one at a time; it ends with the spoke; none without `serve` nor on the hub itself. Real API (temporary hub and spoke on this Mac): same body through the hub as direct; no spoke = computed locally |
 
 ## Contract between the files (frozen: change it here first)
 
@@ -68,7 +69,7 @@ pub fn (mut p Proc) stop()                                              // TERM 
 
 // config.v
 pub struct Kind { pub: list string  build string  dir string  run string  env map[string]string  needs []string  results []string  after string }
-pub struct Config { pub: root string  hub_port int  find_port int  candles_port int  candles_to string  pages_port int  pages_to string  places map[string]int  kinds map[string]Kind }
+pub struct Config { pub: root string  hub_port int  find_port int  candles_port int  candles_to string  pages_port int  pages_to string  places map[string]int  kinds map[string]Kind  serve Kind }  // serve: build, needs, run; run '' = none
 pub fn config_load(path string) !Config
 pub fn config_fill(text string, id string, dir string) string          // {id} {dir}
 pub fn key_load_or_create() ![]u8                                      // ~/.spokd/key, 32 random bytes, folder 700, file 600
@@ -115,7 +116,17 @@ pub fn relay_page(dial fn () !&Link, to string)                         // spoke
 // spoke.v
 pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, stop chan bool)  // places 0 = as the hub says
 // on macOS it runs `caffeinate -s -w <own pid>` for as long as it lives (none when it cannot start: one line, it works anyway)
-pub struct SpokeCfg { pub: candles_port int  pages_to string  places int }  // body of `config`; port 0 = no candle relay (the hub itself)
+pub struct SpokeCfg { pub: candles_port int  pages_to string  places int  serve bool }  // body of `config`; port 0 = no candle relay (the hub itself);
+// serve: keep the program of `serve` running (serve.v); pages_to is '' without it, and for the hub itself
+pub fn (mut s Spoke) dial_page(round int, set int) !&Link                 // a `page` Link of the set of slots `set`; an error once that set is closed
+
+// serve.v: the one program each spoke keeps running for the pages (top-level `serve` of the configuration). No place is used.
+struct ServeSpec { run string  needs []FileRef }                       // body of `serve`
+fn (mut h Hub) serve_conn(mut l Link, mac string, own bool) !           // hub: build, send `serve`, answer `want` until the connection ends
+fn (mut h Hub) serve_look() bool                                        // hub, every beat: the list changed -> `serve` to every spoke
+fn (mut s Spoke) serve_loop(round int, to string, mut p Places)          // spoke: the `serve` connection of a round; the program stops with it
+// the spoke starts `run` in its root (own process group, log ~/.spokd/logs/<name>/serve.log), again 5 s after it ends, at once when
+// `serve` changes; once `to` (pages_to) accepts a connection it opens 4 page slots (relay_page), closed when the program stops
 
 // install.v: `spokd install [--hub address] [--name name]`, as the normal user (root refused). LaunchDaemon com.spokd.spoke runs
 // ~/.spokd/bin/spokd spoke as that user (RunAtLoad, KeepAlive), log ~/.spokd/logs/spoke.log. Pure: the tests run nothing privileged.
@@ -140,13 +151,13 @@ pub fn (mut h Hub) close()
 
 ## Events
 
-The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page"|"user","name":"m1","cores":8,"places":8}`
+The first message of a connection is `hello`: body `{"use":"live"|"place"|"candles"|"page"|"serve"|"user","name":"m1","cores":8,"places":8}`
 (on `live`, `places` 0 = the hub decides). A `user` connection is the command line on
 the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view` every second.
 
 | Event | On | From | Content |
 |---|---|---|---|
-| `config` | live | hub, once, right after `hello` | `{"candles_port","pages_to","places"}` from its `spokd.json`; `places` = the number in `hello`, else the entry of that Mac, else its cores. A change applies at the next connection |
+| `config` | live | hub, once, right after `hello` | `{"candles_port","pages_to","places","serve"}` from its `spokd.json` (`serve`: the file has a program to serve; `pages_to` is '' without it); `places` = the number in `hello`, else the entry of that Mac, else its cores. A change applies at the next connection |
 | `alive` | live | both, every 1 s | spoke: `{"load","mem_free_mb","jobs":[{"id","seconds","line"}],"gap_s"}` |
 | `release` / `released` / `kept` | live | hub / spoke / spoke | give back a held job; the spoke decides, it alone knows whether it started |
 | `stop` | live | hub | stop every job |
@@ -156,9 +167,14 @@ the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view`
 | `started` | place | spoke | the program runs |
 | `done` / `failed` | place | spoke | `{"seconds","results":[FileRef]}` / `{"seconds","why"}` |
 | `bytes` | candles, page | both | raw bytes, passed on as they are |
+| `serve` | serve | hub | `{"run","needs":[FileRef]}`: at the start and whenever the list changes; the spoke stops its program and starts it with these files |
+| `want`, `piece` | serve | spoke / hub | a missing file of `serve`, in pieces of 1 MB; only a file of the current list is given |
 
 ## Decisions
 
+- **One served program per spoke** (`serve`, serve.v): it is not a job (no place, no list, no result) and only spokes run it: the hub runs
+  its own app. Pages wait until it answers at `pages_to`, so a request never reaches a Mac whose program is down or still starting. It is not started while something else answers at `pages_to`: that other program would get the pages.
+  One build at a time on the hub (`buildmu`): the build of a kind and the one of `serve` may write the same program.
 - **The hub is also a spoke**, connected to itself on 127.0.0.1 under the name `hub`, with the real folder of the app as root. For it
   the hub sends no file list (everything is already there) and replaces `127.0.0.1:<candles_port>` by `candles_to` in the environment.
   So there is one way of running a job, not two.

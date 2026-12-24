@@ -138,8 +138,14 @@ and shows it live, refreshed every second. A percentage is time spent against us
 - **Results:** received in a temporary folder, checked, then moved into place. A job that fails changes nothing on the hub.
 - **Shared files have one writer:** `survivors/best.json` is updated on the hub, one study at a time, after the place is already free.
 - **Candles stay on the hub.** The program asks `127.0.0.1` on its own Mac, and the spoke passes the request to the hub's Candlesourcd.
-- **Pages:** the hub listens on `127.0.0.1:18102` and passes each request to the spoke with the fewest requests in progress.
-  Backtestd already sends its pages there when it is busy (`backend/src/serve/offload.v`), and calculates itself if no spoke answers.
+- **Pages:** the hub listens on `127.0.0.1:18103` (`pages_port`) and passes each request to the spoke with the fewest requests in progress.
+  Backtestd sends its pages there when it is busy (`backend/src/serve/offload.v`, `BACKTESTD_PEERS` in `start.sh`), and calculates
+  itself if no spoke answers. The API on the spoke is the one program the configuration names in `serve` (section 5): the hub builds
+  it and sends its files like the files of a job; each spoke (not the hub's own places) keeps it running while it is connected, in its
+  folder, with its log in `~/.spokd/logs/<name>/serve.log`. It starts it again 5 s after it ends, at once (stopped first) when its files
+  change, and stops it, with all its children, when the connection ends or the spoke stops. It uses no place. While another program already answers at `pages_to` (an old API, a tunnel) it does not start it, and looks again every 5 s. A spoke takes page
+  requests only once its program answers at `pages_to`; before that, without `serve`, or when no spoke is there, the hub closes the
+  request at once and Backtestd calculates the page itself.
 
 ### Security
 
@@ -169,6 +175,14 @@ The M1 is always plugged in and already set not to sleep on the power adapter. F
 
 Spokd knows nothing about Backtestd. Each app describes its work in one file. For Backtestd it is `Backtestd/spokd.json`. A kind of
 work says how to list the jobs, the command to run, the files it needs, the results to bring back, and what to do on the hub afterwards.
+One optional entry, `serve` (`build`, `needs`, `run`, with the same meaning as in a kind), is the program every spoke keeps running for
+the pages. For Backtestd it is `backend/bin/backtestd-lbsave` (the clang build of `spokd_list.sh build`, the same program as the
+studies) with the Tradecore plugins of `backend/bin/strategies`, run in `backend/` with `BACKTESTD_PORT=8102`,
+`CANDLESOURCD_URL=http://127.0.0.1:18122` (the candle relay of the spoke), `BACKTESTD_PLUGINS=bin/strategies`,
+`BACKTESTD_CACHE_DIR=data/cache` and an empty `BACKTESTD_PEERS` (a spoke never passes a page on). It reads no other file to answer a
+replay. Measured on this Mac (2026-12-24, clang build, footprint): 152 MB idle, 264 MB with one study loaded, 335 MB with three; a
+first load without its disk cache reached 424 MB. Each study a page asks for stays loaded (Backtestd never unloads one), so on the 8 GB
+M1 the API grows with the number of different studies offloaded to it.
 
 ## 6. The repository
 
@@ -179,7 +193,7 @@ Executd can use it later with its own `spokd.json`.
 Spokd/
   SPOKD.md  README.md  NOTICE (cote's licence)  v.mod
   src/       link.v (connection, signatures)   find.v (broadcast)   hub.v   spoke.v   jobs.v (the list)
-             files.v (sha256, copies)          relay.v (candles, pages)     status.v  main.v   *_test.v
+             files.v (sha256, copies)          relay.v (candles, pages)     serve.v (the API of a spoke)  status.v  main.v   *_test.v
   tools/     build.sh  test.sh
 ```
 

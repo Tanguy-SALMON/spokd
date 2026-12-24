@@ -115,7 +115,8 @@ fn mt_rig() !MtRig {
 		"hub_port": ${p[0]}, "find_port": ${p[1]}, "candles_port": ${p[2]}, "pages_port": ${p[3]},
 		"candles_to": "127.0.0.1:${p[4]}", "pages_to": "127.0.0.1:${p[5]}", "places": {"hub": 2, "m1": 1},
 		"kinds": {"jobs": {"list": "for i in \$(seq 1 12); do [ -e out/j\$i/r.txt ] || echo j\$i; done", "run": "sh bin/prog.sh {id}", "env": {"TALLY": "${dir}/tally", "GATE": "${dir}/gate"},
-			"needs": ["bin"], "results": ["out/{id}"]}}}')!
+			"needs": ["bin"], "results": ["out/{id}"]}},
+		"serve": {"needs": ["bin"], "run": "touch ${dir}/started; sleep 600"}}')!
 	return MtRig{
 		dir:   dir
 		ports: p
@@ -275,7 +276,7 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 	})
 	awake := '/usr/bin/caffeinate -s -w ${spoke.pid}'
 	assert mt_procs(awake) == 1
-	assert r.left().count('/logs/m1/') == 3
+	assert r.left().count('/logs/m1/') - r.left().count('/logs/m1/serve.log') == 3
 	spoke.signal_kill()
 	spoke.wait()
 	r.until('caffeinate ends with the killed spoke', fn [awake] () bool {
@@ -288,7 +289,7 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 	r.until('the new spoke has the 3 jobs', fn [r] () bool {
 		return r.tally('start').filter(it[0] == `k`).len == 8
 	})
-	assert r.left().count('/logs/m1/') == 3
+	assert r.left().count('/logs/m1/') - r.left().count('/logs/m1/serve.log') == 3
 
 	// 8. the end, while every place works: both programs leave on a signal, and their programs with them
 	t0 := time.sys_mono_now()
@@ -329,13 +330,17 @@ fn mt_ask(port int, text string) string {
 fn test_main_the_spoke_follows_the_file_of_the_hub() {
 	mut r := mt_rig()!
 	mut candles := net.listen_tcp(.ip, '127.0.0.1:${r.ports[4]}')!
-	mut app := net.listen_tcp(.ip, '127.0.0.1:${r.ports[5]}')!
 	spawn mt_web(mut candles, 'candles')
-	spawn mt_web(mut app, 'page')
 	mut hub := r.start('hub.log', 'hub')!
 	r.says('hub.log', 'hub connected')
 	mut spoke := r.start('spoke.log', 'spoke', '--hub', '127.0.0.1:${r.ports[0]}', '--name', 'm1')!
 	r.says('hub.log', 'm1 connected')
+	// the test answers for the served program once it runs: the spoke starts nothing at a taken address (serve.v)
+	r.until('the served program runs', fn [r] () bool {
+		return os.exists(r.dir + '/started')
+	})
+	mut app := net.listen_tcp(.ip, '127.0.0.1:${r.ports[5]}')!
+	spawn mt_web(mut app, 'page')
 	want := ['1 places', 'candles SPY', 'page /a']
 	mut got := []string{}
 	for _ in 0 .. 100 {

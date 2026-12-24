@@ -1,6 +1,7 @@
 // spoke.v: the life of one Mac that lends its processor (PLAN.md, "spoke.v"; SPOKD.md sections 2 to 4).
 // It finds the hub, keeps ONE `live` connection to it, says `alive` every second (also without work), and comes back by
 // itself after a cut. The work itself is in place.v (one connection per place), the candles and the pages in relay.v.
+// The program it keeps running for the pages, and when its page slots are open: serve.v.
 // One connection is one round: find, dial, `hello`, the `config` of the hub, new places, `alive` until the cut, then
 // everything of that round is closed and the next round starts 1 s later. The places have no heartbeat of their own, so they
 // never outlive their round.
@@ -41,8 +42,9 @@ const spoke_tick_ms = 20
 pub struct SpokeCfg {
 pub:
 	candles_port int    // the port its programs ask for candles; 0 = no candle relay (the hub itself)
-	pages_to     string // the address of its own Backtestd; '' = no pages
+	pages_to     string // the address of the program it serves (its own Backtestd); '' = no pages
 	places       int    // how many jobs at once
+	serve        bool   // the hub has a program for it to keep running (serve.v); pages only then, once it answers
 }
 
 // SpokeAlive is the body of `alive` from a spoke.
@@ -69,7 +71,10 @@ mut:
 	mu           &sync.Mutex = sync.new_mutex()
 	addr         string  // the hub, while the live connection stands; '' = no hub
 	round        int     // number of the current round
-	links        []&Link // `candles` and `page` Links of this round, closed with it
+	links        []&Link // `candles` and `serve` Links of this round, closed with it
+	pagel        []&Link // `page` Links of this round, closed with it or when the program it serves stops
+	pages        int     // the set of page slots that may dial (serve_pages); 0 = none
+	pages_seq    int     // the last set given out
 }
 
 // spoke_run lends this Mac to the hub until `stop` gets a value or is closed; it returns when its programs are stopped and
@@ -203,10 +208,9 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	p.work(fn [mut s, round] () !&Link {
 		return link_dial(s.hub(round)!, s.key)
 	}, cfg.places)
-	if cfg.pages_to != '' {
-		relay_page(fn [mut s, round] () !&Link {
-			return s.dial_page(round)
-		}, cfg.pages_to)
+	mut served := []thread{}
+	if cfg.serve {
+		served << spawn s.serve_loop(round, cfg.pages_to, mut p)
 	}
 	eprintln('spoke ${s.name}: connected to ${addr}')
 	s.said = ''
@@ -216,6 +220,7 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	// the hub hears the cut first, so it puts our jobs back on its list instead of reading that they failed
 	s.over(mut l)
 	p.quit()
+	served.wait() // its program is stopped, whole group, before the next round
 	reader.wait()
 	if !stopped {
 		s.say('connection lost: ${<-lost}')
@@ -264,8 +269,11 @@ fn (mut s Spoke) begin(addr string) int {
 fn (mut s Spoke) over(mut live Link) {
 	s.mu.lock()
 	s.addr = ''
+	s.pages = 0
 	mut links := s.links.clone()
+	links << s.pagel
 	s.links.clear()
+	s.pagel.clear()
 	s.mu.unlock()
 	live.close()
 	for mut l in links {
@@ -296,14 +304,11 @@ fn (mut s Spoke) dial(use string, round int) !&Link {
 	s.mu.lock()
 	alive := s.addr != '' && s.round == round
 	if alive {
-		mut kept := []&Link{cap: s.links.len + 1}
-		for mut x in s.links {
-			if !x.is_dead() {
-				kept << x
-			}
+		if use == 'page' {
+			s.pagel = spoke_keep(s.pagel, l)
+		} else {
+			s.links = spoke_keep(s.links, l)
 		}
-		kept << l
-		s.links = kept
 	}
 	s.mu.unlock()
 	if !alive {
@@ -313,17 +318,47 @@ fn (mut s Spoke) dial(use string, round int) !&Link {
 	return l
 }
 
-// dial_page is dial for a `page` Link: it tries again every second as long as the round lasts, because an error ends the
-// slot of relay_page for good.
-fn (mut s Spoke) dial_page(round int) !&Link {
+// spoke_keep is the Links of `all` that have not ended, plus l.
+fn spoke_keep(all []&Link, l &Link) []&Link {
+	mut kept := []&Link{cap: all.len + 1}
+	for x in all {
+		if !x.is_dead() {
+			kept << x
+		}
+	}
+	kept << l
+	return kept
+}
+
+// dial_page is dial for a `page` Link of the set of slots `set` (serve_pages): it tries again every second as long as the
+// round lasts and the program it serves answers, because an error ends the slot of relay_page for good.
+fn (mut s Spoke) dial_page(round int, set int) !&Link {
 	for {
-		return s.dial('page', round) or {
-			s.hub(round)!
+		s.page_set(round, set)!
+		mut l := s.dial('page', round) or {
 			time.sleep(spoke_retry_ms * time.millisecond)
 			continue
 		}
+		// the program may have stopped while it was dialed: its Links were closed then, but not one kept after that
+		s.page_set(round, set) or {
+			l.close()
+			return err
+		}
+		return l
 	}
 	return error('no hub')
+}
+
+// page_set is an error once the round is over or the set of page slots `set` is no longer the current one.
+fn (mut s Spoke) page_set(round int, set int) ! {
+	s.hub(round)!
+	s.mu.lock()
+	defer {
+		s.mu.unlock()
+	}
+	if s.pages != set {
+		return error('no program answers')
+	}
 }
 
 // open_candles listens on the candle port of this Mac; the one of an earlier round stays open when it is the same, else it

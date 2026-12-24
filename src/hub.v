@@ -9,6 +9,7 @@
 // Who gets a job: every ready place is woken when there may be one. A place that already runs a job leaves it to a place
 // that runs none. When nothing waits, a job held behind a running one is taken back for a place that runs none.
 // Files of `state`: jobs.json (the list and the durations), memo.json (stopped or not, the `after` still to run), logs/, tmp/.
+// The program every spoke keeps running for the pages (`serve` of the configuration, its `serve` connections): serve.v.
 // Tests: src/hub_test.v.
 module main
 
@@ -170,6 +171,10 @@ mut:
 	needs    map[string]HubNeeds // by the paths asked
 	bad      map[string]string   // `after` that failed: id -> reason
 	said     string
+	buildmu  &sync.Mutex = sync.new_mutex() // one build at a time: a kind and `serve` may build the same program
+	serves   map[string]&Link // the `serve` connection of each Mac (serve.v)
+	serve_at string           // the last body of `serve` sent, '' = none yet
+	serve_fs []FileRef        // its files: the only ones a `want` of a `serve` connection gets
 }
 
 // hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
@@ -348,6 +353,7 @@ fn (mut h Hub) beat() {
 	for !h.tick.timed_wait(hub_beat_s * i64(time.second)) {
 		h.forget_asks()
 		h.look_release()
+		h.serve_look()
 		h.save()
 	}
 }
@@ -387,7 +393,12 @@ fn (mut h Hub) prepare_run(kind string, k Kind, ids []string) ![]string {
 		return error('refused, this program writes the same files: ${line}')
 	}
 	if k.build != '' {
-		h.program('build', k.build)!
+		h.buildmu.lock()
+		h.program('build', k.build) or {
+			h.buildmu.unlock()
+			return err
+		}
+		h.buildmu.unlock()
 	}
 	mut todo := ids.clone()
 	if ids.len == 0 {
@@ -716,6 +727,7 @@ fn (mut h Hub) talk(mut l Link, id int, own bool, local bool) !bool {
 		'place' { h.place(mut l, id, hello.name, own)! }
 		'page' { return h.offer(l, hello.name) }
 		'candles' { h.candles(mut l)! }
+		'serve' { h.serve_conn(mut l, hello.name, own)! }
 		else { return error('unknown use "${hello.use}"') }
 	}
 	return false
@@ -850,7 +862,8 @@ fn (mut h Hub) live(mut l Link, hello PlaceHello, own bool) ! {
 }
 
 // spoke_cfg is what a Mac is told after its `hello`. Its places: the number it asks for, else its entry in the configuration,
-// else one per core. The hub itself needs no relay.
+// else one per core. The hub itself needs no relay and serves no program. Pages go to a spoke only when the configuration has a
+// program to serve (`serve`): without it nothing on the spoke answers at pages_to.
 fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
 	places := if hello.places > 0 {
 		hello.places
@@ -862,10 +875,12 @@ fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
 			places: places
 		}
 	}
+	serve := h.cfg.serve.run != ''
 	return SpokeCfg{
 		candles_port: h.cfg.candles_port
-		pages_to:     h.cfg.pages_to
+		pages_to:     if serve { h.cfg.pages_to } else { '' }
 		places:       places
+		serve:        serve
 	}
 }
 
@@ -918,6 +933,9 @@ fn (mut h Hub) lost(mut m HubMac, why string) {
 	m.last = SpokeAlive{}
 	h.jobs.lost(m.name)
 	mut links := [m.link]
+	if sl := h.serves[m.name] {
+		links << sl
+	}
 	for mut s in h.places {
 		if s.mac == m.name {
 			s.closed = true
@@ -1136,13 +1154,18 @@ fn (mut h Hub) send_file(mut s HubPlace, m Msg) ! {
 	if size < 0 {
 		return error('asks for a file it does not need: ${path}')
 	}
+	hub_pieces(mut s.link, h.cfg.root, path, size)!
+}
+
+// hub_pieces sends the file `path` of root on l in pieces of 1 MB (event `piece`); an empty file is one empty piece.
+fn hub_pieces(mut l Link, root string, path string, size i64) ! {
 	mut off := i64(0)
 	for {
-		data := files_piece(h.cfg.root, path, off, place_piece)!
+		data := files_piece(root, path, off, place_piece)!
 		if data.len == 0 && off < size {
 			return error('${path} became shorter while it was sent')
 		}
-		s.link.emit(Msg{ ev: 'piece', body: json2.encode(PlacePiece{path, off}), data: data })!
+		l.emit(Msg{ ev: 'piece', body: json2.encode(PlacePiece{path, off}), data: data })!
 		off += data.len
 		if off >= size {
 			return
