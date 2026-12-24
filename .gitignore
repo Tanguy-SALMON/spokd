@@ -1,2 +1,11 @@
-bin/
-.DS_Store
+# Inverted: everything is ignored; only what is listed here is versioned.
+*
+!*/
+
+!.gitignore
+!/*.md
+!/NOTICE
+!/install.sh
+!/v.mod
+!/src/*.v
+!/tools/*.sh
