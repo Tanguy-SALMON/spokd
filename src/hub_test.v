@@ -1261,3 +1261,165 @@ fn test_hub_the_cleanup_runs_on_a_spoke_after_its_jobs_never_on_the_hub() {
 	assert !os.exists('${r.dir}/.spokd/logs/hub/cleanup.log'), 'the hub ran the cleanup'
 	r.finish()
 }
+
+// ---- the load rule and `spokd run --first` through the hub (asked 2026-12-24) ----
+
+// test_hub_a_mac_over_its_cores_takes_no_new_job_beside_a_running_one checks the load rule through the real hub: a Mac that
+// runs nothing takes a job whatever its load (the stall rule); one that runs a job gets no new one on a free place while its
+// 1-minute load is above its cores, and `spokd status` says why; equal to its cores, or cores unknown, it does. A job held
+// behind a running one is held there by the load rule instead (it starts nothing more), and is not taken back for a free
+// place of that Mac until its load goes down.
+fn test_hub_a_mac_over_its_cores_takes_no_new_job_beside_a_running_one() {
+	mut r := ht_rig('cpu', 0, {})!
+	r.settle(0)
+	mut m1 := r.fake('m1', 1)!
+	assert r.places_ready(1)
+	busy := MacMetrics{
+		...ht_ok()
+		load:  9.5
+		cores: 8
+	}
+	r.say(mut m1, busy, [])!
+	// 1. it runs nothing: it takes run1 despite its load
+	r.hub.add('jobs', ['run1'])!
+	mut p0 := m1.places[0]
+	run1 := ht_next(mut p0, 2)!
+	assert run1.job == 'run1'
+	p0.emit(Msg{ ev: 'started', job: run1.job, att: run1.att })!
+	running := [PlaceJob{
+		id: 'run1'
+		mb: 0
+	}]
+	r.fake_place(mut m1)!
+	mut p1 := m1.places[1]
+	assert r.places_ready(1)
+	r.say(mut m1, busy, running)!
+	// 2. it runs run1: c1 waits, the status says why
+	r.hub.add('jobs', ['c1'])!
+	assert ht_wait(2, fn [mut r] () bool {
+		return r.held_of('m1') == 'cpu: load 9.5 above 8 cores'
+	}), 'status says "${r.held_of('m1')}"'
+	assert view_text(r.hub.view(), 200).contains('held: cpu: load 9.5 above 8 cores')
+	time.sleep(300 * time.millisecond)
+	assert r.holder('c1') == '', 'c1 was given to a Mac over its cores'
+	// equal to its cores is not above: the next `alive` gives it
+	r.say(mut m1, MacMetrics{ ...busy, load: 8.0 }, running)!
+	c1 := ht_next(mut p1, 3)!
+	assert c1.job == 'c1'
+	r.fake_done(mut p1, c1, 0)!
+	// 3. cores unknown (an older spoke): the rule is skipped
+	r.say(mut m1, MacMetrics{ ...busy, cores: 0 }, running)!
+	r.hub.add('jobs', ['c2'])!
+	c2 := ht_next(mut p1, 3)!
+	assert c2.job == 'c2'
+	r.fake_done(mut p1, c2, 0)!
+	// 4. over its cores again: x1 cannot go to the free place p1, so p0 holds it behind run1 (that adds no work)
+	r.say(mut m1, busy, running)!
+	p0.emit(Msg{ ev: 'ready' })!
+	r.hub.add('jobs', ['x1'])!
+	x1 := ht_next(mut p0, 3)!
+	assert x1.job == 'x1'
+	// nothing waits and p1 is free, but taking x1 back for it would run two jobs at once on m1: no `release`
+	mut live := m1.live
+	if m := ht_next_live(mut live, 2) {
+		assert false, 'the hub sent ${m.ev} ${m.job} to a Mac over its cores'
+	}
+	assert r.holder('x1') == 'm1'
+	// the load goes down: x1 is asked back and goes to the free place
+	r.say(mut m1, MacMetrics{ ...busy, load: 2.0 }, running)!
+	rel := ht_next_live(mut live, 3)!
+	assert rel.ev == 'release' && rel.job == 'x1'
+	live.emit(Msg{ ev: 'released', job: x1.job, att: x1.att })!
+	again := ht_next(mut p1, 3)!
+	assert again.job == 'x1'
+	m1.close()
+	r.finish()
+}
+
+// test_hub_run_first_goes_before_the_rest_also_after_a_restart checks `spokd run --first` through the hub: the event
+// `run_first` of the command line adds its jobs as first ones; they are handed out before the jobs of an earlier batch
+// without the flag, even longer ones, longest first among themselves, and the order survives a restart (the saved list).
+fn test_hub_run_first_goes_before_the_rest_also_after_a_restart() {
+	mut r := ht_rig('first', 0, {})!
+	mut h := r.hub
+	h.mu.lock()
+	h.jobs.usual = {
+		'n1': 900.0
+		'n2': 800.0
+		'f1': 10.0
+		'f2': 20.0
+	}
+	h.mu.unlock()
+	r.hub.add('jobs', ['n1', 'n2'])!
+	mut u := r.link('user', '')!
+	u.emit(Msg{ ev: 'run_first', body: '{"kind":"jobs","ids":["f1","f2","n2"]}' })!
+	ok := u.next(3)!
+	assert ok.ev == 'ok' && ok.body == '{"added":2}', ok.body
+	u.close()
+	// the list saved by close keeps the flag; n2, already waiting, became a first one
+	r.hub.close()
+	saved := jobs_load('${r.dir}/state/jobs.json')!
+	assert saved.all.filter(it.first).map(it.id) == ['n2', 'f1', 'f2']
+	r.start()!
+	r.settle(0)
+	mut m1 := r.fake('m1', 1)!
+	mut p := m1.places[0]
+	mut order := []string{}
+	for _ in 0 .. 4 {
+		m := ht_next(mut p, 3)!
+		order << m.job
+		r.fake_done(mut p, m, 0)!
+	}
+	assert order == ['n2', 'f2', 'f1', 'n1']
+	m1.close()
+	r.finish()
+}
+
+// test_hub_a_first_job_held_behind_a_running_one_goes_before_a_waiting_one checks that a `--first` job held behind a
+// running one is preferred as a waiting one would be: a free place does not take the waiting job without the flag; the hub
+// asks the holder to give the first one back, and the free place gets it.
+fn test_hub_a_first_job_held_behind_a_running_one_goes_before_a_waiting_one() {
+	mut r := ht_rig('firstheld', 0, {})!
+	r.settle(0)
+	mut m1 := r.fake('m1', 1)!
+	assert r.places_ready(1)
+	r.say(mut m1, ht_ok(), [])!
+	r.hub.add('jobs', ['run1'])!
+	mut p0 := m1.places[0]
+	run1 := ht_next(mut p0, 2)!
+	p0.emit(Msg{ ev: 'started', job: run1.job, att: run1.att })!
+	p0.emit(Msg{ ev: 'ready' })!
+	r.hub.add_as('jobs', ['f1'], true)!
+	f1 := ht_next(mut p0, 3)!
+	assert f1.job == 'f1' // held behind run1: no free place
+	r.hub.add('jobs', ['n1'])!
+	time.sleep(200 * time.millisecond)
+	assert r.holder('n1') == ''
+	// a free place comes: it asks f1 back instead of taking n1
+	r.fake_place(mut m1)!
+	mut p1 := m1.places[1]
+	mut live := m1.live
+	rel := ht_next_live(mut live, 3)!
+	assert rel.ev == 'release' && rel.job == 'f1', '${rel.ev} ${rel.job}'
+	assert r.holder('n1') == '', 'n1 was given before the --first job'
+	live.emit(Msg{ ev: 'released', job: f1.job, att: f1.att })!
+	got := ht_next(mut p1, 3)!
+	assert got.job == 'f1'
+	r.fake_done(mut p1, got, 0)!
+	n1 := ht_next(mut p1, 3)!
+	assert n1.job == 'n1'
+	m1.close()
+	r.finish()
+}
+
+// ht_next_live is the next message of a live connection that is not `alive` or the `config` it got first.
+fn ht_next_live(mut l Link, s int) !Msg {
+	end := place_now() + s
+	for place_now() < end {
+		m := ht_next(mut l, 1) or { continue }
+		if m.ev != 'config' {
+			return m
+		}
+	}
+	return error('nothing in ${s} s')
+}

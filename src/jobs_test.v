@@ -3,6 +3,7 @@ module main
 
 import os
 import rand
+import x.json2
 
 fn jt_find(j Jobs, id string) Job {
 	for x in j.all {
@@ -348,4 +349,49 @@ fn test_peak_kept_and_saved() {
 	os.write_file(path, '{"all":[],"usual":{"a":3.5}}')!
 	old := jobs_load(path)!
 	assert old.usual['a'] == 3.5 && old.peak.len == 0
+}
+
+// test_first_jobs_go_before_the_rest checks `spokd run --first`: those jobs are handed out before every job without the
+// flag, also one added earlier and longer, longest first among themselves; an id already waiting becomes a first one
+// without being added twice; the flag is saved, and a list saved by an older hub (no "first") loads with none.
+fn test_first_jobs_go_before_the_rest() {
+	mut j := Jobs{}
+	j.usual = {
+		'long':    500.0
+		'w':       400.0
+		'f_long':  50.0
+		'f_short': 5.0
+	}
+	j.add('s', ['long', 'w', 'new'])
+	j.add_as('s', ['f_short', 'f_long'], true)
+	j.add_as('s', ['w'], true)
+	assert j.all.len == 5
+	assert (j.peek(false) or { panic('none') }).id == 'w'
+	path := os.join_path(os.temp_dir(), 'spokd-jobs-first-${os.getpid()}.json')
+	defer {
+		os.rm(path) or {}
+	}
+	j.save(path)!
+	mut l := jobs_load(path)!
+	assert l.all.filter(it.first).map(it.id) == ['w', 'f_short', 'f_long']
+	mut order := []string{}
+	for _ in 0 .. 5 {
+		order << (l.take('m', false, 0) or { panic('none') }).id
+	}
+	assert order == ['w', 'f_long', 'f_short', 'new', 'long']
+	// a finished job added again without the flag is a plain one
+	l.finished('w', 1, true, '', 1.0, false)
+	l.add('s', ['w'])
+	assert !l.all[l.jobs_index('w')].first
+	// an older list: the same text without the field
+	text := json2.encode(Jobs{
+		all: [Job{
+			id:   'a'
+			kind: 's'
+		}]
+	})
+	assert text.contains('"first":false')
+	os.write_file(path, text.replace(',"first":false', ''))!
+	old := jobs_load(path)!
+	assert old.all.len == 1 && !old.all[0].first && (old.peek(false) or { panic('none') }).id == 'a'
 }

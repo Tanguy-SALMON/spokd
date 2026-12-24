@@ -69,6 +69,7 @@ Install again after the `PATH` changes. The commands (`spokd status`, `run`, `st
 | `spokd run pick` | recalculates "This week's set" |
 | `spokd run growth` | recalculates the growth snapshots |
 | `spokd run all` | the three above, in that order |
+| `spokd run --first <kind> id ...` | those jobs go before every waiting job without the flag, also ones added earlier (longest first among them; a job held behind a running one too); the flag is kept in the saved list. Backtestd's growth parts use it (`backend/src/serve/growth_spokd.v`); a program or hub that refuses it: the page computes them itself |
 | `spokd stop` | stops the work; the next `spokd run` continues with what was left |
 
 What `spokd status` will look like (example, not real output):
@@ -140,6 +141,8 @@ and shows it live, refreshed every second. A percentage is time spent against us
 - **The spoke connects to the hub**, never the reverse, so a spoke opens no port on the network.
 - **Places:** a spoke opens one connection per job it can run at once: one per core to start with, set by `places` in the config.
 - **Longest first:** the hub remembers how long each job took and hands out the long ones first, so a run does not end on one long job.
+  Jobs added with `spokd run --first` go before all the others (event `run_first`, same body as `run`; a hub that does not know it
+  answers "unknown command").
 - **Files by content:** each program or input file has a sha256. The hub sends only what the spoke lacks. All Macs always run the same version.
 - **Results:** received in a temporary folder, checked, then moved into place. A job that fails changes nothing on the hub.
 - **Shared files have one writer:** `survivors/best.json` is updated on the hub, one study at a time, after the place is already free.
@@ -235,7 +238,10 @@ Two more optional entries (PLAN-BALANCE.md):
 - `priority`, a list of Mac names: who gets a waiting job first. A job goes to the first Mac in this order that has a free place and
   may take one; a Mac may not while it is too hot (thermal level 1 without a fan, 2 with one), its memory pressure is critical, the
   job's memory (its peak of the last run, measured by the spoke; 1 GB when never measured) does not fit in what is free less what the
-  running jobs have yet to grow to, or it got a job less than 5 s ago while it runs others. A Mac that runs nothing may always take one
+  running jobs have yet to grow to, or it got a job less than 5 s ago while it runs others, or (while it runs a job) its 1-minute load
+  is above its cores (both as it reports them; cores unknown: not checked). A job held behind a running one replaces it, so the load
+  does not hold it; taking it back for a free place of a Mac over its cores would add work, so it is not taken back.
+  A Mac that runs nothing may always take one
   (unless its memory pressure or thermal level is critical), so a run never stalls. A Mac not listed comes after the listed ones; `hub` stays last unless listed. `places`
   stays the upper limit. Each Mac sends its load, free and total memory, pressure, thermal level and fan in `alive`; `spokd status`
   shows, under each Mac, its free memory, thermal level, fan, the pressure when not normal, and why it is held back.

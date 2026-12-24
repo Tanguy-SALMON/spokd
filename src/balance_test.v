@@ -312,3 +312,36 @@ fn test_ahead_by_rank_not_hot() {
 		assert false, 'gave to ${got} without a place'
 	}
 }
+
+// test_hold_cpu_load_above_cores checks the load rule (asked 2026-12-24): a Mac that runs a job takes no new one while its
+// 1-minute load is above its cores; equal is not above; unknown cores (0, an old spoke) skip the rule; a Mac that runs
+// nothing still takes one (the stall rule); a job held behind a running one replaces it, so balance_ahead ignores the load.
+fn test_hold_cpu_load_above_cores() {
+	assert balance_hold(bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 8.0 }), 500, bt_now) == ''
+	assert balance_hold(bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 9.5 }), 500, bt_now) == 'cpu: load 9.5 above 8 cores'
+	assert balance_hold(bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 50, cores: 0 }), 500,
+		bt_now) == ''
+	idle := BalanceMac{
+		...bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 50 })
+		running: 0
+	}
+	assert balance_hold(idle, 500, bt_now) == ''
+	hot := BalanceMac{
+		name:         'm1'
+		metrics:      MacMetrics{
+			...bt_metrics()
+			load: 50
+		}
+		ahead_places: 1
+		running:      1
+	}
+	assert balance_ahead([hot], bt_priority, bt_hub) or { '' } == 'm1'
+	// it comes after heat and pressure, before memory and the 5 s rule
+	both := BalanceMac{
+		...bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 9.5, mem_free_mb: 10 })
+		last_given: bt_now
+	}
+	assert balance_hold(both, 500, bt_now).starts_with('cpu:')
+	assert balance_hold(bt_busy('m1', MacMetrics{ ...bt_metrics(), load: 9.5, thermal: 2 }),
+		500, bt_now).starts_with('hot')
+}

@@ -26,11 +26,26 @@ macOS itself uses to slow the CPU down. The hub reports the same fields for itse
    - or memory pressure is critical (4), or the job does not fit: free memory, less what the running jobs have yet to
      grow to, is under the peak this job needed last time (see "Memory per job");
    - or it already runs a job and got one less than 5 s ago (the memory of the new job is not visible yet).
+   - or it already runs a job and its 1-minute load is above its core count (both as the Mac reports them in `alive`; cores
+     unknown, an older spoke: rule skipped). Asked 2026-12-24. A job held behind a running one replaces it and is not held by
+     the load; taking such a job back for a free place of that Mac would run one more at once, so it is not taken back either.
 4. A Mac that runs nothing may always take one job unless its pressure is critical or thermal >= 3, so a run never stalls.
 5. Running jobs are never stopped or moved by these rules; they only hold back new ones.
 
 `places` stays the upper limit per Mac. `spokd status` shows per Mac: load, free memory, thermal, fan, and why it is
 held back.
+
+## Jobs first: `spokd run --first` (asked 2026-12-24)
+
+- `spokd run --first <kind> id ...` sends the event `run_first` (the body of `run`). Its jobs are handed out before every waiting
+  job without the flag, also those added by an earlier run; among themselves, longest first. An id already waiting becomes a
+  first one (not added twice).
+- A first job held behind a running one is preferred the same way: a free place that would get a waiting job without the flag
+  asks the holder to give the first one back instead (when its Mac may take it).
+- The flag is a field of each job in `jobs.json` (`first`), so it survives a hub restart; a list saved by an older hub loads
+  (no field = false). Without the flag, `run` and its body are unchanged.
+- A hub that does not know `run_first` answers "unknown command"; an older program takes `--first` for a kind and refuses it. In
+  Backtestd, `backend/src/serve/growth_spokd.v` passes `--first`; when it is refused, the existing local fallback computes the parts.
 
 ## Memory per job
 
@@ -54,8 +69,9 @@ it next to the usual time of the job and sends it with the next offer. A job nev
 
 ## Checks
 
-Unit tests of the choice (priority order, each hold reason, the stall rule, a spoke of an older version that sends no
-new field), `tools/test.sh`, then a live run with a kind of many short jobs: the M2 fills first, then the M1, then the hub.
+Unit tests of the choice (priority order, each hold reason including the load above the cores, the stall rule, a spoke of an
+older version that sends no new field; `--first` order, its saved flag and an older list), `tools/test.sh`, then a live run with a kind of
+many short jobs: the M2 fills first, then the M1, then the hub.
 
 ## Order of deploy
 

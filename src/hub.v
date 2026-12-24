@@ -10,6 +10,7 @@
 // (PLAN-BALANCE.md): a free place of the first Mac in `priority` that may take one, by its metrics of `alive` and the peak
 // memory the job needed last time; a place that already runs a job holds the next one only when no free place may take
 // it. When nothing waits, a job held behind a running one is taken back for a free place whose Mac may take one.
+// `spokd run --first` (event `run_first`): its jobs go before every job without it, waiting or held behind a running one.
 // Files of `state`: jobs.json (the list and the durations), memo.json (stopped or not, the `after` still to run), logs/, tmp/.
 // The program every spoke keeps running for the pages (`serve` of the configuration, its `serve` connections): serve.v.
 // A new Mac gets the key with the 6-digit code of `spokd code` (the `code` command of a `user` Link), on the network port: pair.v.
@@ -393,6 +394,12 @@ fn (mut h Hub) note_run_end() {
 // Returns how many were added: a job already on the list is not added twice. It refuses while another program that writes
 // the same files runs on this Mac.
 pub fn (mut h Hub) run_kind(kind string, ids []string) !int {
+	return h.run_kind_as(kind, ids, false)
+}
+
+// run_kind_as is run_kind; with `first` (`spokd run --first`) the jobs are handed out before every job without it, also the
+// ones added by an earlier run (jobs.v jobs_before).
+pub fn (mut h Hub) run_kind_as(kind string, ids []string, first bool) !int {
 	k := h.cfg.kinds[kind] or {
 		return error('unknown kind "${kind}"; known: ${h.cfg.kinds.keys().join(', ')}')
 	}
@@ -409,7 +416,7 @@ pub fn (mut h Hub) run_kind(kind string, ids []string) !int {
 		h.mu.unlock()
 	}
 	todo := h.prepare_run(kind, k, ids)!
-	return h.add(kind, todo)
+	return h.add_as(kind, todo, first)
 }
 
 // prepare_run does the slow part of run_kind, without the mutex, and returns the ids to add.
@@ -470,6 +477,11 @@ fn hub_foreign(list string) ?string {
 
 // add puts the ids on the list and wakes the places. When nothing was left, a new run begins and the counts start at 0.
 fn (mut h Hub) add(kind string, ids []string) !int {
+	return h.add_as(kind, ids, false)
+}
+
+// add_as is add; `first` as in run_kind_as.
+fn (mut h Hub) add_as(kind string, ids []string, first bool) !int {
 	h.mu.lock()
 	if h.closing {
 		h.mu.unlock()
@@ -486,7 +498,7 @@ fn (mut h Hub) add(kind string, ids []string) !int {
 			fresh[id] = true
 		}
 	}
-	h.jobs.add(kind, ids)
+	h.jobs.add_as(kind, ids, first)
 	h.memo.paused = false
 	h.dirty = true
 	h.mu.unlock()
@@ -856,7 +868,7 @@ fn (mut h Hub) user(mut l Link) {
 			'code' {
 				answer = h.user_code()
 			}
-			'run' {
+			'run', 'run_first' {
 				answer = h.user_run(m) or {
 					Msg{
 						ev:   'error'
@@ -890,12 +902,14 @@ fn (mut h Hub) user_code() Msg {
 	}
 }
 
-// user_run is `run`: `ok` with the number of jobs added.
+// user_run is `run`, or `run_first` (`spokd run --first`: the same body, its jobs go first): `ok` with the number of jobs
+// added. A separate event, not a field of the body: a hub that does not know it answers "unknown command" instead of adding
+// the jobs without their order, and the body of `run` stays as it was.
 fn (mut h Hub) user_run(m Msg) !Msg {
 	r := json2.decode[HubRun](m.body)!
 	return Msg{
 		ev:   'ok'
-		body: json2.encode(HubAdded{h.run_kind(r.kind, r.ids)!})
+		body: json2.encode(HubAdded{h.run_kind_as(r.kind, r.ids, m.ev == 'run_first')!})
 	}
 }
 
@@ -1216,6 +1230,14 @@ fn (mut h Hub) give(mut s HubPlace) {
 			return
 		}
 		to_free := !s.busy()
+		if to_free {
+			if _ := h.back_first(s) {
+				// a `--first` job held behind a running one goes before the waiting one: ask for it back instead
+				h.mu.unlock()
+				h.look_release()
+				return
+			}
+		}
 		job := h.jobs.take(s.mac, s.own, hub_now()) or {
 			h.mu.unlock()
 			h.look_release()
@@ -1350,7 +1372,8 @@ fn hub_pieces(mut l Link, root string, path string, size i64) ! {
 
 // look_release: for each place that runs nothing and finds nothing to do, asks for one job held behind a running one, on
 // any Mac. The spoke decides: it alone knows whether the job has started. Not Jobs.to_release: it does not see which job is
-// about to start, nor one held on the same Mac.
+// about to start, nor one held on the same Mac. A place that would get a waiting job without `--first` asks back a
+// `--first` one held behind a running one instead (back_first): it goes before every job without the flag.
 fn (mut h Hub) look_release() {
 	mut asks := []&HubGive{}
 	mut links := []&Link{}
@@ -1363,19 +1386,20 @@ fn (mut h Hub) look_release() {
 			}
 		}
 		for t in h.places {
-			if !t.ready || t.closed || t.busy() || h.waits(t.own) {
+			if !t.ready || t.closed || t.busy() {
 				continue
+			}
+			waits := h.waits(t.own)
+			if waits && h.back_first(t) == none {
+				continue // the waiting job goes to t
 			}
 			if asked > 0 {
 				asked-- // a job is already on its way for this one
 				continue
 			}
-			mut g := h.movable(t.own) or { continue }
-			if tm := h.macs[t.mac] {
-				// a Mac that may not take a job (balance.v) does not take one back either
-				if balance_hold(h.balance_mac(tm), h.jobs.peak[g.job.id], place_now()) != '' {
-					continue
-				}
+			mut g := h.movable(t.own, waits) or { continue }
+			if !h.may_take_back(t, g) {
+				continue
 			}
 			m := h.macs[g.mac] or { continue }
 			g.asked = place_now()
@@ -1389,9 +1413,41 @@ fn (mut h Hub) look_release() {
 	}
 }
 
-// movable is the longest job held behind a running one and not asked for yet; one for the hub only stays on the hub.
-fn (h &Hub) movable(own bool) ?&HubGive {
+// may_take_back tells whether the free place t may take back the held job g: a Mac that may not take a job (balance.v:
+// heat, pressure, a load above its cores, memory, the 5 s rule) does not take one back either, since that starts one more
+// job at once on it. The mutex is held by the caller.
+fn (h &Hub) may_take_back(t &HubPlace, g &HubGive) bool {
+	tm := h.macs[t.mac] or { return true }
+	return balance_hold(h.balance_mac(tm), h.jobs.peak[g.job.id], place_now()) == ''
+}
+
+// back_first is the `--first` job held behind a running one that the free place t asks back rather than take the waiting
+// job it would get now, which has no `--first`; none when the waiting job has it, when nothing waits (look_release then
+// takes back any held job), when no such job is held, or when t's Mac may not take it back. The mutex is held by the caller.
+fn (h &Hub) back_first(t &HubPlace) ?&HubGive {
+	next := h.jobs.peek(t.own) or { return none }
+	if next.first {
+		return none
+	}
+	g := h.movable(t.own, true)?
+	if !h.may_take_back(t, g) {
+		return none
+	}
+	return g
+}
+
+// give_first tells whether the job of g is a `--first` one now: the list says (add_as may have marked it since it was given).
+// The mutex is held by the caller.
+fn (h &Hub) give_first(g &HubGive) bool {
+	i := h.jobs.jobs_holds(g.job.id, g.job.att, false)
+	return i >= 0 && h.jobs.all[i].first
+}
+
+// movable is the job held behind a running one and not asked for yet that goes first (jobs_before: `--first`, then the
+// longest); only a `--first` one when first_only; one for the hub only stays on the hub. The mutex is held by the caller.
+fn (h &Hub) movable(own bool, first_only bool) ?&HubGive {
 	mut best := &HubGive(unsafe { nil })
+	mut best_first := false
 	for s in h.places {
 		if s.closed || !s.running() {
 			continue
@@ -1400,8 +1456,16 @@ fn (h &Hub) movable(own bool) ?&HubGive {
 			if g.stage != .held || g.asked > 0 || (g.job.hub_only && !own) {
 				continue
 			}
-			if isnil(best) || jobs_longer(g.job.usual, best.job.usual) {
+			first := h.give_first(g)
+			if first_only && !first {
+				continue
+			}
+			if isnil(best) || jobs_before(Job{ first: first }, g.job.usual, Job{
+				first: best_first
+			}, best.job.usual)
+			{
 				best = g
+				best_first = first
 			}
 		}
 	}

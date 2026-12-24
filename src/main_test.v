@@ -239,6 +239,8 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 
 	// 3. run, status, and the errors of the hub
 	assert r.cmd(1, 'run', 'nothing').contains('unknown kind "nothing"')
+	// --first is an option of run, not a kind: the hub gets `run_first` with the kind after it
+	assert r.cmd(1, 'run', '--first', 'nothing').contains('unknown kind "nothing"')
 	out := r.cmd(0, 'run', 'jobs')
 	assert out.contains('12 added'), out
 	r.until('4 jobs are done and every place works', fn [r] () bool {

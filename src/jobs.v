@@ -27,6 +27,7 @@ pub mut:
 	why      string // the reason of a final failure
 	hub_only bool   // failed once on a spoke: only the hub may retry it
 	usual    f64    // seconds of the last good run, 0 = unknown
+	first    bool   // added by `spokd run --first`: handed out before every job without it (absent in an older list = false)
 }
 
 // Jobs is the whole list plus the memory of how long each job usually takes and the peak memory it needed (MB, measured
@@ -80,9 +81,18 @@ fn (mut j Jobs) jobs_back(i int) {
 // add puts jobs on the list. An id already waiting, held or running is skipped; a finished one is run again
 // (its old entry is replaced, so an id is never twice in the list).
 pub fn (mut j Jobs) add(kind string, ids []string) {
+	j.add_as(kind, ids, false)
+}
+
+// add_as is add; with `first` (`spokd run --first`) the jobs go before every job without it, and an id already on the
+// list that is not finished becomes a first one too (it is not added twice).
+pub fn (mut j Jobs) add_as(kind string, ids []string, first bool) {
 	for id in ids {
 		i := j.jobs_index(id)
 		if i >= 0 && jobs_active(j.all[i].state) {
+			if first {
+				j.all[i].first = true
+			}
 			continue
 		}
 		fresh := Job{
@@ -90,6 +100,7 @@ pub fn (mut j Jobs) add(kind string, ids []string) {
 			kind:  kind
 			usual: j.usual[id]
 			att:   if i >= 0 { j.all[i].att } else { 0 }
+			first: first
 		}
 		if i >= 0 {
 			j.all[i] = fresh
@@ -113,14 +124,24 @@ fn jobs_longer(a f64, b f64) bool {
 	return a > b
 }
 
-// jobs_next is the index of the longest waiting job a Mac may take, or -1. A spoke never gets a hub_only job.
+// jobs_before is true when job a is handed out before job b: a `--first` job before one without it, then the longer one
+// (jobs_longer on the usual times, an unknown time first). The hub uses it for the jobs held behind a running one too.
+fn jobs_before(a Job, a_usual f64, b Job, b_usual f64) bool {
+	if a.first != b.first {
+		return a.first
+	}
+	return jobs_longer(a_usual, b_usual)
+}
+
+// jobs_next is the index of the waiting job a Mac may take that goes first (jobs_before: the `--first` ones, then the
+// longest), or -1. A spoke never gets a hub_only job.
 fn (j &Jobs) jobs_next(is_hub bool) int {
 	mut best := -1
 	for i, x in j.all {
 		if x.state != .waiting || (x.hub_only && !is_hub) {
 			continue
 		}
-		if best < 0 || jobs_longer(j.usual[x.id], j.usual[j.all[best].id]) {
+		if best < 0 || jobs_before(x, j.usual[x.id], j.all[best], j.usual[j.all[best].id]) {
 			best = i
 		}
 	}
@@ -207,7 +228,8 @@ const jobs_hub_name = 'hub'
 
 // to_release finds a job held (not running) by another Mac that could be taken back for `mac`, which has
 // room: only when nothing waits that `mac` could take. A job waiting for the hub only does not count for a
-// spoke, and a hub-only job is never offered to a spoke. The hub then sends `release` to the holder, which decides.
+// spoke, and a hub-only job is never offered to a spoke. Order: jobs_before. The hub then sends `release` to the holder,
+// which decides.
 pub fn (j &Jobs) to_release(mac string) ?Job {
 	spoke := mac != jobs_hub_name
 	mut best := -1
@@ -219,7 +241,7 @@ pub fn (j &Jobs) to_release(mac string) ?Job {
 			return none
 		}
 		if x.state == .held && x.mac != mac {
-			if best < 0 || jobs_longer(j.usual[x.id], j.usual[j.all[best].id]) {
+			if best < 0 || jobs_before(x, j.usual[x.id], j.all[best], j.usual[j.all[best].id]) {
 				best = i
 			}
 		}

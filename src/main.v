@@ -19,7 +19,7 @@ import x.json2
 const main_usage = 'usage:
   spokd hub [--config path]                                    the main Mac; path: ./spokd.json when not given
   spokd spoke [--hub address] [--name name] [--places n]       this Mac works for the hub
-  spokd run <kind> [id ...]                                    add work, or go on after a stop
+  spokd run [--first] <kind> [id ...]                          add work, or go on after a stop; --first: before the rest
   spokd status                                                 what every Mac is doing
   spokd stop                                                   stop the work; the next run goes on with it
   spokd code                                                   on the hub: a 6-digit code for one new Mac (10 tries)
@@ -240,21 +240,25 @@ fn main_view(mut l Link) !View {
 	return json2.decode[View](main_ask(mut l, Msg{ ev: 'status' }, main_answer_s)!.body)!
 }
 
-// main_run is `spokd run <kind> [id ...]`. The hub builds the program and makes the list first: that may take minutes.
+// main_run is `spokd run [--first] <kind> [id ...]`. The hub builds the program and makes the list first: that may take
+// minutes. --first sends `run_first` instead of `run` (same body): those jobs are handed out before every job without it.
 fn main_run(args []string) ! {
-	if args.len == 0 {
-		return error('run what? `spokd run <kind> [id ...]`')
+	first := args.len > 0 && args[0] == '--first'
+	rest := if first { args[1..] } else { args }
+	if rest.len == 0 {
+		return error('run what? `spokd run [--first] <kind> [id ...]`')
 	}
 	mut l := main_dial()!
 	defer {
 		l.close()
 	}
 	body := json2.encode(HubRun{
-		kind: args[0]
-		ids:  args[1..]
+		kind: rest[0]
+		ids:  rest[1..]
 	})
-	added := json2.decode[HubAdded](main_ask(mut l, Msg{ ev: 'run', body: body }, 0)!.body)!.added
-	println('${args[0]}: ${added} added, ${main_view(mut l)!.left} left; `spokd status` shows the progress')
+	ev := if first { 'run_first' } else { 'run' }
+	added := json2.decode[HubAdded](main_ask(mut l, Msg{ ev: ev, body: body }, 0)!.body)!.added
+	println('${rest[0]}: ${added} added, ${main_view(mut l)!.left} left; `spokd status` shows the progress')
 }
 
 // main_stop is `spokd stop`.

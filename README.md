@@ -86,7 +86,8 @@ Two optional entries of `spokd.json` say who gets the work and what a spoke does
 ```
 
 - `priority`: a waiting job goes to the first Mac in this order that has a free place and may take one (not too hot, memory
-  pressure not critical, the job's memory fits, no job given to it in the last 5 s while it runs others). A Mac not listed comes
+  pressure not critical, its 1-minute load not above its cores while it runs a job (cores unknown: not checked), the job's memory
+  fits, no job given to it in the last 5 s while it runs others). A Mac not listed comes
   after the listed ones; `hub` stays last unless listed. Without the entry: the spokes, then the hub. `places` stays the upper limit.
   `spokd status` shows, under each Mac, its free memory, thermal level, fan and why it is held back.
 - `cleanup`: a command each spoke runs after each job ends, in the background, one at a time (a job that ends while it runs asks for
@@ -103,6 +104,7 @@ waiting or running), each spoke restarts its `serve` program once, so the candle
 |---|---|
 | `spokd run studies` | builds the program, lists the jobs that are out of date and shares them; also goes on after a stop |
 | `spokd run studies <id> ...` | only those jobs |
+| `spokd run --first <kind> <id> ...` | those jobs go before every waiting job without the flag (also one added earlier), longest first among them; kept after a hub restart |
 | `spokd status` | live screen, every second: each Mac, its jobs, what is left, what failed and why |
 | `spokd stop` | stops every program on every Mac; the jobs wait for the next `run` |
 | `spokd code` | a 6-digit code for one new Mac (10 tries) |

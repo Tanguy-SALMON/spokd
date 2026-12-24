@@ -1,7 +1,8 @@
 // balance.v: who gets the next job (PLAN-BALANCE.md, "Who gets the next job"). Pure functions: no I/O, no clock;
 // the caller passes the time (`now`, in seconds) and the metrics each Mac last sent in `alive`.
 // Order: the Macs listed in `priority` (spokd.json) in list order, then the unlisted ones, then the hub unless listed.
-// A Mac with a free place takes the job unless balance_hold gives a reason; running jobs are never stopped or moved.
+// A Mac with a free place takes the job unless balance_hold gives a reason (heat, pressure, a 1-minute load above its
+// cores, memory, the 5 s rule); running jobs are never stopped or moved.
 // MacMetrics is defined in metrics.v. Used by hub.v (may_give, look_release, view). Tests: src/balance_test.v, and
 // through the real hub in src/hub_test.v.
 module main
@@ -79,11 +80,21 @@ fn balance_idle_hold(mm MacMetrics) string {
 	return ''
 }
 
+// balance_cpu returns a reason when the 1-minute load the Mac reports is above its core count (both from `alive`), so a
+// Mac that already runs a job does not start more work at once; '' otherwise, and when the cores are unknown (0: an old
+// spoke) the rule is skipped (asked 2026-12-24).
+fn balance_cpu(mm MacMetrics) string {
+	if mm.cores > 0 && mm.load > f64(mm.cores) {
+		return 'cpu: load ${mm.load:.1f} above ${mm.cores} cores'
+	}
+	return ''
+}
+
 // balance_hold returns '' when the Mac may take a new job now, else a short plain reason for the status screen.
 // need_mb is the peak the job needed last time (0 = never measured = 1 GB); now is the hub's time in seconds.
-// Rules in order: no free place; idle Mac (balance_idle_hold); heat; critical pressure; the job does not fit in
-// free memory less what the running jobs have yet to grow to (skipped when mem_total_mb is 0: an old spoke);
-// a job was given less than 5 s ago.
+// Rules in order: no free place; idle Mac (balance_idle_hold); heat; critical pressure; the 1-minute load above the
+// cores (balance_cpu); the job does not fit in free memory less what the running jobs have yet to grow to (skipped
+// when mem_total_mb is 0: an old spoke); a job was given less than 5 s ago.
 pub fn balance_hold(m BalanceMac, need_mb int, now f64) string {
 	if m.free_places <= 0 {
 		return 'no free place'
@@ -98,6 +109,10 @@ pub fn balance_hold(m BalanceMac, need_mb int, now f64) string {
 	}
 	if mm.pressure >= balance_pressure_critical {
 		return 'memory pressure critical'
+	}
+	cpu := balance_cpu(mm)
+	if cpu != '' {
+		return cpu
 	}
 	need := balance_need(need_mb)
 	if mm.mem_total_mb > 0 && mm.mem_free_mb - m.pending_mb < need {
@@ -145,7 +160,8 @@ pub fn balance_choose(macs []BalanceMac, need_mb int, priority []string, hub str
 
 // balance_ahead returns the Mac, first by rank, whose place that runs a job may hold the waiting job behind it, so it
 // starts the moment the running one ends (SPOKD.md "No dead time"). Only when no free place may take it (the caller asks
-// balance_choose first); the held job replaces the running one, so only heat and critical pressure hold it back.
+// balance_choose first); the held job replaces the running one, so only heat and critical pressure hold it back (not the
+// load: it starts no more work at once; a held job taken back for a free place does, and hub.v look_release asks balance_hold).
 pub fn balance_ahead(macs []BalanceMac, priority []string, hub string) ?string {
 	mut best := -1
 	mut best_rank := 0
