@@ -201,7 +201,9 @@ fn test_pair_join_finds_the_hub_and_keeps_another_key() {
 	}
 	// no address: the beacon, unsigned, gives the hub; the key is stored, mode 600
 	code := r.hub.pair.open()!
-	main_pair('', code, find)!
+	main_pair('', code, find, fn () []string {
+		return []string{} // the beacon is heard: no scan
+	})!
 	file := r.dir + '/home/.spokd/key'
 	assert os.read_bytes(file)! == pair_test_key
 	assert os.stat(file)!.mode & 0o777 == 0o600
@@ -210,7 +212,9 @@ fn test_pair_join_finds_the_hub_and_keeps_another_key() {
 	other := 'another-key-0123456789abcdefghij'.bytes()
 	config_key_publish(file, other)!
 	code2 := r.hub.pair.open()!
-	main_pair(r.addr(), code2, 0) or {
+	main_pair(r.addr(), code2, 0, fn () []string {
+		return []string{}
+	}) or {
 		assert err.msg().contains('already has another key'), err.msg()
 		assert os.read_bytes(file)! == other
 		return

@@ -182,7 +182,7 @@ the hub: it sends `run`, `stop` or `status`, and gets `ok`, `error`, or a `view`
 - **Order of a job in a place:** ask (`ready`) while the current job runs, receive the next job and its files, hold it, start it the
   moment the current one ends, and only then send the results of the finished one. Asking, sending and running are separate threads.
 - **Folder of a spoke:** `~/.spokd/work/<app folder name>`. Results stay there; the next version overwrites them.
-- **Reason of a failure:** the last line the program printed that is not empty, plus its exit code. The full log is kept.
+- **Reason of a failure:** the last panic or error line the program printed (`V panic: ...`, `error: ...`), else the last line that is not empty, plus its exit code. The full log is kept.
 - **After a good job**, the hub installs the results, frees nothing (the place is already busy again) and runs `after` alone, in order.
 - **The spokes take the load first** (user, 2026-12-24: "even for small task I'd like the M1 to take charge of the load"): a free
   place of the hub leaves a waiting job to a free place of a spoke (`better`, `hub.v`). It takes jobs only when no spoke place is free,

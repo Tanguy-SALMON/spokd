@@ -2,7 +2,7 @@
 // `spokd install [--hub address] [--name name]`, once on a spoke Mac by its normal user: `spokd spoke` starts with the system,
 // restarts when it dies (a LaunchDaemon with KeepAlive, running as that user), and the spoke keeps the Mac awake on the power
 // adapter (spoke.v, spoke_keep_awake). Order: refuse root and a Mac with the hub service, the key (as `join`: the 6-digit code
-// typed, the hub at --hub or found by its beacon), the program in
+// typed, the hub at --hub, or found by its beacon, else by the scan of the /24: scan.v), the program in
 // ~/.spokd/bin, the plist in ~/.spokd, then the three sudo steps. sudo asks the password itself on the terminal: this program
 // never reads or stores a password.
 // `spokd install hub [--config path]`, once on the main Mac by its normal user, no sudo: `spokd hub` runs as a LaunchAgent of
@@ -66,7 +66,8 @@ fn main_install(opt map[string]string) ! {
 	}
 	if !os.exists(main_dir('key')) {
 		// the code from the keyboard, never printed; --hub is the hub to pair with too
-		main_pair(opt['hub'] or { '' }, os.input_opt('code: ') or { '' }, config_default_find_port)!
+		main_pair(opt['hub'] or { '' }, os.input_opt('code: ') or { '' }, config_default_find_port,
+			scan_local)!
 	}
 	user := install_user()!
 	println(install_run(os.home_dir(), user, opt, install_terminal)!)

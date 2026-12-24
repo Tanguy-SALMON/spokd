@@ -250,3 +250,27 @@ fn test_programs_die_with_a_killed_spokd() {
 	assert pids.len == 4 && alive == pids, 'started ${pids}, alive before the kill ${alive}'
 	assert left.len == 0, 'still running after the kill: ${left}'
 }
+
+// test_reason_line_is_the_panic_not_the_backtrace_hint: a V program that panics prints its message, then the backtrace, then
+// a hint; the reason of the failure is the message. Without such a line it is the last line.
+fn test_reason_line_is_the_panic_not_the_backtrace_hint() {
+	d := proc_tmp('reason')
+	defer { os.rmdir_all(d) or {} }
+	mut p := proc_start('echo working; echo "V panic: no bars for SPY"; echo " v hash: f49c872"; echo "0   job  0x0000000100 main__main + 52"; echo "(build with \\`-g\\` to see the .v line of every frame)"; exit 1',
+		d, {}, os.join_path(d, 'log'))!
+	code_p := p.wait()
+	assert code_p == 1
+	assert p.reason_line() == 'V panic: no bars for SPY'
+	assert p.last_line().starts_with('(build with')
+	mut q := proc_start('echo "error: candles: 503 Loading"; echo cleanup done; exit 2', d, {}, os.join_path(d,
+		'log2'))!
+	code_q := q.wait()
+	assert code_q == 2
+	assert q.reason_line() == 'error: candles: 503 Loading'
+	mut s := proc_start('echo working; echo boom; exit 3', d, {}, os.join_path(d, 'log3'))!
+	code_s := s.wait()
+	assert code_s == 3
+	assert s.reason_line() == 'boom'
+	assert proc_is_reason('spokd: build: x.v:3:1: error: unknown function')
+	assert !proc_is_reason('0   job  0x0000000100 main__main + 52')
+}

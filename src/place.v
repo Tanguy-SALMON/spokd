@@ -75,7 +75,8 @@ struct PlaceDone {
 	results []FileRef
 }
 
-// PlaceFailed is the body of `failed`: the time and the reason (last line printed and exit code).
+// PlaceFailed is the body of `failed`: the time and the reason (the panic or error line, else the last line printed, and
+// the exit code).
 struct PlaceFailed {
 	seconds f64
 	why     string
@@ -626,7 +627,7 @@ fn (mut s PlaceSess) shipper() {
 	}
 }
 
-// verdict makes `done` (with the list of the result files) or `failed` (last line and exit code) for a finished job.
+// verdict makes `done` (with the list of the result files) or `failed` (reason_line and exit code) for a finished job.
 // The list travels in the head of the message (64 KB at most): a job whose list does not fit is failed, with that reason.
 fn (mut s PlaceSess) verdict(o PlaceOut) Msg {
 	r := o.run
@@ -637,7 +638,7 @@ fn (mut s PlaceSess) verdict(o PlaceOut) Msg {
 	if stopped {
 		why = 'stopped'
 	} else if why == '' && o.code != 0 {
-		line := r.proc.last_line()
+		line := r.proc.reason_line()
 		why = if line == '' { 'exit code ${o.code}' } else { '${line} (exit code ${o.code})' }
 	}
 	if why == '' {

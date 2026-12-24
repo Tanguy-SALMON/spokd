@@ -174,7 +174,8 @@ fn main_hub(opt map[string]string) ! {
 	h.close()
 }
 
-// main_spoke is `spokd spoke`. Without --hub it listens for the hub, again after each cut: the address may have changed.
+// main_spoke is `spokd spoke`. Without --hub it listens for the hub, then scans the local network for it (scan.v), again
+// after each cut: the address may have changed.
 fn main_spoke(opt map[string]string) ! {
 	if !os.exists(main_dir('key')) {
 		return error('this Mac has no key yet: `spokd code` on the hub gives a 6-digit code, `spokd join <code>` here gets the key')
@@ -196,7 +197,7 @@ fn main_spoke(opt map[string]string) ! {
 		return if addr != '' {
 			addr
 		} else {
-			beacon_find(key, config_default_find_port, main_find_s)!
+			main_find(key, config_default_find_port, scan_local)!
 		}
 	}, key, main_dir('work'), places, stop)
 	main_wait()
@@ -338,23 +339,36 @@ fn main_join(args []string) ! {
 	if rest.len > 1 || (rest.len == 1 && rest[0].starts_with('--')) {
 		return error('`spokd join [--hub address] <code>` takes one code')
 	}
-	main_pair(hub, rest[0] or { os.input_opt('code: ') or { '' } }, config_default_find_port)!
+	main_pair(hub, rest[0] or { os.input_opt('code: ') or { '' } }, config_default_find_port,
+		scan_local)!
 }
 
-// main_pair gets the key from the hub at `hub` ('' = the sender of the first beacon heard on find_port) with the code
-// `typed`, and stores it. A key that is already there is not replaced: on the hub, that would shut out every spoke.
-fn main_pair(hub string, typed string, find_port int) ! {
+// main_pair gets the key from the hub at `hub` with the code `typed`, and stores it. Without `hub`: the sender of the first
+// beacon heard on find_port, else the first address of `scan` that pairs with the code (scan.v). A key that is already
+// there is not replaced: on the hub, that would shut out every spoke.
+fn main_pair(hub string, typed string, find_port int, scan ScanAddrs) ! {
 	code := typed.trim_space()
 	if !pair_code_ok(code) {
 		return error('this is not a code: `spokd code` on the hub shows ${pair_digits} digits')
 	}
 	mut addr := main_hub_addr(hub)
+	mut key := []u8{}
 	if addr == '' {
-		addr = beacon_find_unsigned(find_port, main_join_find_s) or {
-			return error('no hub heard on this network (UDP port ${find_port}, ${main_join_find_s} s): give its address with --hub')
+		if heard := beacon_find_unsigned(find_port, main_join_find_s) {
+			addr = heard
+		} else {
+			println('no beacon heard: looking for the hub on this network')
+			addr, key = scan_pair(scan(), code) or {
+				if err.code() == pair_err_wrong {
+					return err // a hub was found: the code was wrong, --hub would not help
+				}
+				return error('${err.msg()}; no beacon heard either (UDP port ${find_port}, ${main_join_find_s} s): give its address with --hub')
+			}
 		}
 	}
-	key := pair_dial(addr, code)!
+	if key.len == 0 {
+		key = pair_dial(addr, code)!
+	}
 	file := main_dir('key')
 	if !os.exists(file) {
 		os.mkdir_all(os.dir(file), mode: 0o700)!
@@ -364,4 +378,14 @@ fn main_pair(hub string, typed string, find_port int) ! {
 		return error('this Mac already has another key; to replace it, remove ${file} first')
 	}
 	println('joined the hub at ${addr}; `spokd spoke` now works for it')
+}
+
+// main_find is how a spoke that has the key finds the hub at each round: the beacon on find_port, else a scan of the
+// addresses of `scan` (scan.v). Returns "host:port".
+fn main_find(key []u8, find_port int, scan ScanAddrs) !string {
+	return beacon_find(key, find_port, main_find_s) or {
+		scan_paired(scan(), key) or {
+			return error('${err.msg()}; no beacon heard either (UDP port ${find_port})')
+		}
+	}
 }

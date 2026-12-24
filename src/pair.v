@@ -41,6 +41,9 @@ const pair_label_listen = 'spokd1 pair listen'
 const pair_wrong = u8(0)
 const pair_right = u8(1)
 
+// Code of the error of pair_dial when a real hub said the code is wrong: its try is spent, the search for a hub ends (scan.v).
+const pair_err_wrong = 2
+
 // Pairing is the open code of the hub. Guarded by its own mutex; never held during a network wait or PBKDF2.
 @[heap]
 struct Pairing {
@@ -206,9 +209,11 @@ fn pair_dial(addr string, code string) ![]u8 {
 	if head[0] == pair_wrong {
 		left := int((link_read_until(mut c, 1, end) or { [u8(0)] })[0])
 		if left == 0 {
-			return error('wrong code, and no try is left: `spokd code` on the hub gives a new one')
+			return error_with_code('wrong code, and no try is left: `spokd code` on the hub gives a new one',
+				pair_err_wrong)
 		}
-		return error('wrong code: ${left} ${if left == 1 { 'try' } else { 'tries' }} left')
+		return error_with_code('wrong code: ${left} ${if left == 1 { 'try' } else { 'tries' }} left',
+			pair_err_wrong)
 	}
 	rest := link_read_until(mut c, 2 * key_size, end) or {
 		return error('the hub at ${addr} did not answer: ${err.msg()}')

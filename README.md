@@ -65,7 +65,7 @@ Options go after `sh -s --`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh -s -- --name m1
-curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh -s -- --hub <hub address>   # when the broadcast does not reach this Mac
+curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh | sh -s -- --hub <hub address>   # only for a hub outside this Mac's /24
 ```
 
 The spoke's name is the Mac's host name without the domain, or `--name`. **Choose how many jobs it runs at once** by adding that name,
@@ -153,7 +153,8 @@ flowchart LR
 ```
 
 Arrows go from the side that opens the connection. A spoke opens no TCP port to the network (its relays listen on 127.0.0.1); while it
-looks for the hub it listens for the beacon on UDP 8141, not at all when started with `--hub`.
+looks for the hub it listens for the beacon on UDP 8141, then, when none is heard, tries TCP 8140 on every address of its /24
+(scan.v; the handshake of the key, or the pairing code, tells which one is the hub); neither when started with `--hub`.
 
 ```mermaid
 sequenceDiagram
@@ -204,7 +205,8 @@ Details (every file, link, timeout and folder): [ARCHITECTURE.md](ARCHITECTURE.m
 - Hub: V 0.5.x and clang to build; whatever the app's own commands need (for Backtestd, V for its `build` step).
 - Spoke: nothing more. `spokd` and the job program are built with clang, which links the garbage collector into the program, so
   neither needs V or `libgc.dylib` on the spoke.
-- The Macs on one local network (or `--hub address`), with clocks within 60 s of each other.
+- The Macs on one local network (the spoke finds the hub by its beacon, else by trying every address of its /24; `--hub address` for a
+  hub elsewhere), with clocks within 60 s of each other for the beacon.
 
 ## Publishing a new build
 
@@ -232,7 +234,7 @@ Tests: `tools/test.sh` (every `src/*_test.v`, built with clang like the program)
   with FileVault waits for its password after a restart before the LaunchDaemon runs.
 - The hub service runs only while its user is logged in (a LaunchAgent). It keeps the `PATH` of the terminal that installed it:
   install again after the `PATH` changes.
-- Clocks must agree within 60 s, or the beacon is ignored (`--hub address` avoids the beacon).
+- Clocks must agree within 60 s, or the beacon is ignored (the scan of the /24 then still finds the hub; `--hub address` avoids both).
 - Messages are signed, not encrypted.
 
 ## Licence

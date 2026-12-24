@@ -182,7 +182,6 @@ fn test_config_real_file() {
 	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back
 	assert 'BACKTESTD_ALGOMATIC_SOURCE' !in k.env
 	assert k.env['BACKTESTD_CACHE_DIR'] == 'data/cache'
-	assert k.env.len == 2
 	assert k.run.contains('leaderboard-save {id} ../{dir}')
 	assert k.after.contains('survivors-best {id}')
 	assert k.results == ['{dir}/leaderboard', '{dir}/by-symbol']

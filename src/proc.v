@@ -18,6 +18,7 @@ const proc_grace_ms = 2000 // time given to TERM before KILL (contract: 2 s)
 const proc_poll_ms = 5 // how often stop looks whether the group is empty
 const proc_tail_bytes = 4096 // last_line reads at most this many bytes of the log end
 const proc_line_max = 200 // last_line returns at most this many characters
+const proc_reason_bytes = 16384 // reason_line reads at most this many bytes: a V backtrace after the panic line fits
 
 // The guard: it keeps the last complete line of its input, the groups that live now. The input ends when this program is
 // gone, however it ended; then the guard kills them. KILL at once: the results of an interrupted job are never used, and a
@@ -153,14 +154,7 @@ pub fn (mut p Proc) wait() int {
 // lines are cut at the start of the line). Only the last 4 KB of the log are read.
 // A carriage return also ends a line, so a progress bar shows its newest state.
 pub fn (p &Proc) last_line() string {
-	mut f := os.open(p.log) or { return '' }
-	defer { f.close() }
-	size := i64(os.file_size(p.log)) // a log may be larger than 2 GB: never an int
-	n := int(if size < proc_tail_bytes { size } else { i64(proc_tail_bytes) })
-	f.seek(size - n, .start) or { return '' }
-	mut buf := []u8{len: n}
-	got := f.read(mut buf) or { return '' }
-	text := buf[..got].bytestr()
+	text := proc_tail(p.log, proc_tail_bytes)
 	for part in text.split_any('\n\r').reverse() {
 		line := part.trim_space()
 		if line != '' {
@@ -169,6 +163,41 @@ pub fn (p &Proc) last_line() string {
 		}
 	}
 	return ''
+}
+
+// reason_line is why a failed program ended, for `failed`: the last panic or error line among the last 16 KB of the log
+// ("V panic: ...", "error: ...", "... error: ..."), at most 200 characters; else last_line. A V program that panics prints
+// its backtrace after the message and ends with a hint ("build with `-g` to see ..."), which says nothing of the failure.
+pub fn (p &Proc) reason_line() string {
+	text := proc_tail(p.log, proc_reason_bytes)
+	for part in text.split_any('\n\r').reverse() {
+		line := part.trim_space()
+		if proc_is_reason(line) {
+			r := line.runes()
+			return if r.len > proc_line_max { r[..proc_line_max].string() } else { line }
+		}
+	}
+	return p.last_line()
+}
+
+// proc_is_reason is true for a line that says why a program failed: a V panic, or a line that begins with or holds
+// "error:" (any case), or begins with "fatal".
+fn proc_is_reason(line string) bool {
+	low := line.to_lower()
+	return line.starts_with('V panic:') || low.starts_with('panic:') || low.starts_with('error')
+		|| low.contains('error:') || low.starts_with('fatal')
+}
+
+// proc_tail is the last n_max bytes of the file at path; '' when it cannot be read.
+fn proc_tail(path string, n_max int) string {
+	mut f := os.open(path) or { return '' }
+	defer { f.close() }
+	size := i64(os.file_size(path)) // a log may be larger than 2 GB: never an int
+	n := int(if size < n_max { size } else { i64(n_max) })
+	f.seek(size - n, .start) or { return '' }
+	mut buf := []u8{len: n}
+	got := f.read(mut buf) or { return '' }
+	return buf[..got].bytestr()
 }
 
 // group_alive says whether any process of the group still exists (a zombie counts).

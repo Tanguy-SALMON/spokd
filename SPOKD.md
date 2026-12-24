@@ -20,7 +20,10 @@ On the new Mac, once, as its normal user (not with `sudo`):
 2. On the hub, run `spokd code` (the hub must be running): it prints a 6-digit code. In the Terminal of the new Mac, run
    `./spokd install`. If the Mac has no key yet, it asks for that code and gets the key from the hub with it. The code works for one
    Mac, for 10 wrong tries in all, and until the hub stops (no time limit); a new `spokd code` replaces it. No command prints the key. Then `sudo` asks for the Mac's password; `spokd` itself never reads or keeps it.
-   Options: `--hub <address>` when the broadcast does not reach this Mac (the code is then sent to that hub too), `--name <name>` for another name than the Mac's.
+   Nothing else to give: the new Mac finds the hub by itself, by its beacon, or else by trying port 8140 on every address of its local
+   network (the /24 of each private address: 192.168.1.1 to .254, for example); the hub is the one that answers the code. A code is
+   spent only on a real hub that has a code open. Options: `--name <name>` for another name than the Mac's; `--hub <address>` only for
+   a hub outside this /24 or on another port.
 
 What it does: it puts the program at `~/.spokd/bin/spokd` and installs the LaunchDaemon `/Library/LaunchDaemons/com.spokd.spoke.plist`,
 which runs `spokd spoke` as you, at every start of the Mac, and again whenever it stops. Its log is `~/.spokd/logs/spoke.log`.
@@ -220,7 +223,9 @@ Spokd/
 
 - The hub must stay on: it has the candles and the results.
 - The M1 has 8 GB and also runs Executd's engine. If it becomes slow, lower its `places`.
-- The Macs must be on the same network. If broadcast is blocked, give the spoke the hub's address: `spokd install --hub <address>`.
+- The Macs must be on the same network. When the beacon (broadcast) is blocked, a spoke tries port 8140 on every address of its /24
+  (about 2 s) and keeps the one that passes the handshake of the key. A hub outside that /24 (another subnet, a VPN) needs
+  `spokd install --hub <address>`.
 - The nightly job at 03:00 writes the same files, so `spokd run` refuses to start while it runs.
 - About 105 studies stay "out of date" even after a good run, because Candlesourcd has no 1Min candles for some of their symbols. Each
   `spokd run studies` calculates them again.
