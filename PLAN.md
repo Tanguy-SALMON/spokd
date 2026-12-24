@@ -22,6 +22,7 @@ One task = one file + its test. A phase starts when every test of the phase befo
 | 6 | Commands: `spokd install hub` (the hub as a service of the user, no sudo) | `install.v` | the plist passes `plutil -lint`; the launchctl commands as text; the real program with a fake launchctl: a hub started by hand refused, the service reinstalled, the key never printed; each install refused on the Mac of the other |
 | 6 | pick, growth, clean up | later | as in SPOKD.md, steps 4 and 5 |
 | 7 | Pages: the API runs on the spoke (`serve` in the configuration) | `serve.v` | the program runs on the spoke with the files of the hub; no page Link before it answers; again 5 s after it ends and at once when its files change, one at a time; it ends with the spoke; none without `serve` nor on the hub itself. Real API (temporary hub and spoke on this Mac): same body through the hub as direct; no spoke = computed locally |
+| 7 | Pairing: `spokd code`, `spokd join [--hub address] <code>` (a 6-digit code instead of the 64-character key) | `pair.v` | the right code gives the key; a wrong one says the tries left; the 10th wrong try ends the code; a second use, no code open, a false hub are refused |
 
 ## Contract between the files (frozen: change it here first)
 

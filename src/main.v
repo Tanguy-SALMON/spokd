@@ -1,7 +1,7 @@
 // main.v: the program `spokd` (SPOKD.md section 1, PLAN.md "Commands"). It reads the command line and calls the other files.
 //   hub, spoke          run until Ctrl-C (or TERM, or the end of the terminal), then stop their programs and leave.
 //   run, status, stop   talk to the hub that runs on this Mac: one `user` Link on 127.0.0.1.
-//   code, join          show the key on the hub, store it on a spoke.
+//   code, join          a 6-digit code from the running hub; a new Mac gives it to get the key (pair.v).
 //   install             on a spoke, once: start `spokd spoke` with the system, again when it dies (install.v).
 //   install hub         on the hub, once: `spokd hub` runs as a service of the user, again when it dies (install.v).
 // Folders: ~/.spokd/key (config.v), ~/.spokd/hub (the state of hub.v, and `port`: where the running hub listens, so the
@@ -22,13 +22,16 @@ const main_usage = 'usage:
   spokd run <kind> [id ...]                                    add work, or go on after a stop
   spokd status                                                 what every Mac is doing
   spokd stop                                                   stop the work; the next run goes on with it
-  spokd code                                                   on the hub: the code that a new Mac asks for
-  spokd join <code>                                            on a new Mac: store the code
+  spokd code                                                   on the hub: a 6-digit code for one new Mac (10 tries)
+  spokd join [--hub address] <code>                            on a new Mac: get the key with that code
   spokd install [--hub address] [--name name]                  on a new Mac, once: the spoke starts with the Mac
   spokd install hub [--config path]                            on the main Mac, once: the hub runs as a service of the user'
 
 // Time a spoke listens for the hub before it tries again: the hub calls every 2 s. A stop is not seen while it listens.
 const main_find_s = 3
+
+// Time a new Mac listens for the beacon of the hub when `join` is given no address: the hub calls every 2 s.
+const main_join_find_s = 5
 
 // Longest wait for an answer that needs no work: the hub sends a `view` every second.
 const main_answer_s = 10
@@ -90,7 +93,7 @@ fn main_command(args []string) ! {
 			match name {
 				'status' { main_status()! }
 				'stop' { main_stop()! }
-				else { println(key_load_or_create()!.hex()) }
+				else { main_code()! }
 			}
 		}
 		else {
@@ -174,7 +177,7 @@ fn main_hub(opt map[string]string) ! {
 // main_spoke is `spokd spoke`. Without --hub it listens for the hub, again after each cut: the address may have changed.
 fn main_spoke(opt map[string]string) ! {
 	if !os.exists(main_dir('key')) {
-		return error('this Mac has no code yet: `spokd code` on the hub shows it, `spokd join <code>` stores it here')
+		return error('this Mac has no key yet: `spokd code` on the hub gives a 6-digit code, `spokd join <code>` here gets the key')
 	}
 	key := key_load_or_create()!
 	// without the domain: macOS changes it with the network, and the hub would see another Mac
@@ -186,10 +189,7 @@ fn main_spoke(opt map[string]string) ! {
 	if 'places' in opt && places < 1 {
 		return error('--places must be a number from 1')
 	}
-	mut addr := opt['hub'] or { '' }
-	if addr != '' && !addr.contains(':') {
-		addr += ':${config_default_hub_port}'
-	}
+	addr := main_hub_addr(opt['hub'] or { '' })
 	main_catch()!
 	stop := chan bool{cap: 1}
 	run := spawn spoke_run(name, fn [addr, key] () !string {
@@ -303,24 +303,65 @@ fn main_screen(text string, height int) string {
 
 // ---- the key ----
 
-// main_join is `spokd join <code>`; without a code it is read from the keyboard. The code is never printed back. A key that
-// is already there is not replaced: on the hub, that would shut out every spoke.
+// main_hub_addr completes the address of a hub given by the user: the default port when it has none; '' stays ''.
+fn main_hub_addr(addr string) string {
+	return if addr != '' && !addr.contains(':') {
+		addr + ':${config_default_hub_port}'
+	} else {
+		addr
+	}
+}
+
+// main_code is `spokd code`: the running hub opens a new code (an earlier one ends) and it is printed with what to do.
+fn main_code() ! {
+	mut l := main_dial()!
+	defer {
+		l.close()
+	}
+	code := json2.decode[PairCode](main_ask(mut l, Msg{ ev: 'code' }, main_answer_s)!.body)!.code
+	println(code)
+	println('on the new Mac: `spokd join ${code}` (or type it when `spokd install` asks); it works for one Mac, ${pair_tries} tries, while this hub runs')
+}
+
+// main_join is `spokd join [--hub address] <code>`; without a code it is read from the keyboard. The code is never printed
+// back.
 fn main_join(args []string) ! {
-	if args.len > 1 {
-		return error('`spokd join <code>` takes one code')
+	mut rest := args.clone()
+	mut hub := ''
+	if rest.len > 0 && rest[0] == '--hub' {
+		hub = rest[1] or { return error('--hub needs an address') }
+		if hub == '' {
+			return error('--hub needs an address')
+		}
+		rest = rest[2..].clone()
 	}
-	typed := args[0] or { os.input_opt('code: ') or { '' } }
-	key := beacon_unhex(typed.trim_space().to_lower()) or { []u8{} }
-	if key.len != key_size {
-		return error('this is not a code: `spokd code` on the hub shows ${2 * key_size} characters, 0-9 and a-f')
+	if rest.len > 1 || (rest.len == 1 && rest[0].starts_with('--')) {
+		return error('`spokd join [--hub address] <code>` takes one code')
 	}
+	main_pair(hub, rest[0] or { os.input_opt('code: ') or { '' } }, config_default_find_port)!
+}
+
+// main_pair gets the key from the hub at `hub` ('' = the sender of the first beacon heard on find_port) with the code
+// `typed`, and stores it. A key that is already there is not replaced: on the hub, that would shut out every spoke.
+fn main_pair(hub string, typed string, find_port int) ! {
+	code := typed.trim_space()
+	if !pair_code_ok(code) {
+		return error('this is not a code: `spokd code` on the hub shows ${pair_digits} digits')
+	}
+	mut addr := main_hub_addr(hub)
+	if addr == '' {
+		addr = beacon_find_unsigned(find_port, main_join_find_s) or {
+			return error('no hub heard on this network (UDP port ${find_port}, ${main_join_find_s} s): give its address with --hub')
+		}
+	}
+	key := pair_dial(addr, code)!
 	file := main_dir('key')
 	if !os.exists(file) {
 		os.mkdir_all(os.dir(file), mode: 0o700)!
 		config_key_publish(file, key)!
 	}
 	if !frame_equal(key_load_or_create()!, key) {
-		return error('this Mac already has another code; to replace it, remove ${file} first')
+		return error('this Mac already has another key; to replace it, remove ${file} first')
 	}
-	println('stored; `spokd spoke` now works for that hub')
+	println('joined the hub at ${addr}; `spokd spoke` now works for it')
 }

@@ -1,5 +1,6 @@
 // beacon.v: how a spoke finds the hub. The hub shouts "spokd1 <hub port> <unix time> <hex HMAC>" by UDP every 2 s;
 // a spoke listens, accepts only a text signed with the shared key and recent, and takes the sender's address.
+// A new Mac that has no key yet (`spokd join`, pair.v) can only check the shape of the text (beacon_find_unsigned).
 // Wired in: hub and spoke commands (main.v, later). Plan: PLAN.md, "Contract between the files".
 module main
 
@@ -32,6 +33,23 @@ fn beacon_text(key []u8, hub_port int, ts i64) string {
 // beacon_parse checks a received text: shape, port range, HMAC (constant time), time within 60 s.
 // Returns the hub port from the text. Anything else is an error: the caller ignores it.
 fn beacon_parse(key []u8, text string, now i64) !int {
+	port := beacon_shape(text)!
+	parts := text.split(' ')
+	got := beacon_unhex(parts[3]) or { return error('bad hex') }
+	want := beacon_hmac(key, 'spokd1 ${parts[1]} ${parts[2]}'.bytes())
+	if got.len != want.len || !hmac.equal(got, want) {
+		return error('bad signature')
+	}
+	ts := parts[2].i64()
+	if ts < now - beacon_max_age_s || ts > now + beacon_max_age_s {
+		return error('bad time')
+	}
+	return port
+}
+
+// beacon_shape checks what can be checked without the key: four words, `spokd1`, a port from 1 to 65535, a time of
+// digits, a signature of 64 lowercase hex characters. Returns the port. A new Mac that pairs (pair.v) has no key yet.
+fn beacon_shape(text string) !int {
 	parts := text.split(' ')
 	if parts.len != 4 || parts[0] != 'spokd1' {
 		return error('not a beacon')
@@ -44,14 +62,9 @@ fn beacon_parse(key []u8, text string, now i64) !int {
 	if port < 1 || port > 65535 {
 		return error('bad port')
 	}
-	got := beacon_unhex(parts[3]) or { return error('bad hex') }
-	want := beacon_hmac(key, 'spokd1 ${parts[1]} ${parts[2]}'.bytes())
-	if got.len != want.len || !hmac.equal(got, want) {
-		return error('bad signature')
-	}
-	ts := parts[2].i64()
-	if ts < now - beacon_max_age_s || ts > now + beacon_max_age_s {
-		return error('bad time')
+	sig := beacon_unhex(parts[3]) or { return error('bad hex') }
+	if sig.len != 32 {
+		return error('bad signature length')
 	}
 	return port
 }
@@ -149,6 +162,20 @@ fn beacon_round(key []u8, hub_port int, find_port int) {
 // with the port written in the text. Texts that are not correctly signed, are too old or too new, or are garbage
 // are ignored. Error when nothing valid came in time. Needs the clocks of hub and spoke within 60 s.
 pub fn beacon_find(key []u8, find_port int, wait_s int) !string {
+	return beacon_listen(find_port, wait_s, fn [key] (text string) !int {
+		return beacon_parse(key, text, time.now().unix())
+	})
+}
+
+// beacon_find_unsigned is beacon_find for a Mac that has no key yet (pairing, pair.v): it takes the first well-formed text
+// (beacon_shape), signature and time unchecked. Anyone on the network can send one; the pairing itself notices a false hub.
+pub fn beacon_find_unsigned(find_port int, wait_s int) !string {
+	return beacon_listen(find_port, wait_s, beacon_shape)
+}
+
+// beacon_listen listens on find_port for up to wait_s seconds; `accept` gives the hub port of a text, or an error for a text
+// to ignore. Returns "ip of the sender:port".
+fn beacon_listen(find_port int, wait_s int, accept fn (string) !int) !string {
 	mut c := net.listen_udp('0.0.0.0:${find_port}')!
 	defer {
 		c.close() or {}
@@ -161,7 +188,7 @@ pub fn beacon_find(key []u8, find_port int, wait_s int) !string {
 		if n <= 0 || n > beacon_max_text {
 			continue
 		}
-		port := beacon_parse(key, buf[..n].bytestr(), time.now().unix()) or { continue }
+		port := accept(buf[..n].bytestr()) or { continue }
 		return '${beacon_host(from)}:${port}'
 	}
 	return error('no hub found on port ${find_port} in ${wait_s} s')

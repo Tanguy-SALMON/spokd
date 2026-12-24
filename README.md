@@ -38,7 +38,7 @@ devices on the local network: allow it, or the spokes cannot reach the hub.
 The commands below call `spokd`; the installs do not change your `PATH`, so either use `~/.spokd/bin/spokd` or add
 `export PATH="$HOME/.spokd/bin:$PATH"` to `~/.zshrc`.
 
-Show the join code for the other Macs (keep it private, like a password):
+Give a new Mac a 6-digit code (it works for one Mac, 10 wrong tries in all, while the hub runs; a new one replaces it):
 
 ```sh
 spokd code
@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanguy-SALMON/spokd/main/install.sh
 
 It downloads `spokd` and `SHA256SUMS` from the `dist` branch, checks the checksum, then runs `spokd install`, which asks for:
 
-1. the **join code** (from `spokd code` on the hub; it is never printed back), and
+1. the **6-digit code** (from `spokd code` on the hub, which must be running; with it the Mac gets the key), and
 2. the **Mac's password** (asked by `sudo`, never read or kept by spokd).
 
 It copies the program to `~/.spokd/bin/spokd` and installs a LaunchDaemon (`/Library/LaunchDaemons/com.spokd.spoke.plist`) that runs
@@ -86,7 +86,7 @@ in the app folder (it replaces the service; unfinished jobs go back on the list)
 | `spokd run studies <id> ...` | only those jobs |
 | `spokd status` | live screen, every second: each Mac, its jobs, what is left, what failed and why |
 | `spokd stop` | stops every program on every Mac; the jobs wait for the next `run` |
-| `spokd code` | the join code for a new Mac |
+| `spokd code` | a 6-digit code for one new Mac (10 tries) |
 
 Remove a spoke: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist`.
 Remove the hub service: `launchctl bootout gui/$(id -u)/com.spokd.hub`, then `rm ~/Library/LaunchAgents/com.spokd.hub.plist`.
@@ -182,15 +182,18 @@ Details (every file, link, timeout and folder): [ARCHITECTURE.md](ARCHITECTURE.m
 
 ## Security, in plain words
 
-- The hub and its spokes share one secret: a 32-byte key in `~/.spokd/key` (mode 600). `spokd code` shows it on the hub, `spokd install`
-  (or `spokd join`) stores it on a spoke. Whoever has it can join your hub, and **a spoke runs the commands the hub sends it, as its
-  user**: treat the code like a password.
+- The hub and its spokes share one secret: a 32-byte key in `~/.spokd/key` (mode 600). No command prints it. A new Mac gets it with a
+  6-digit code from `spokd code` on the hub (`spokd install`, or `spokd join [--hub address] <code>`): the code is proved, the key is sent
+  masked and signed. A code works for one Mac, for 10 wrong tries, while the hub runs. Whoever has the key can join your hub, and
+  **a spoke runs the commands the hub sends it, as its user**.
+- **6 digits are few:** someone who records your local network during a pairing can try every code offline and so work out the key.
+  Pair on a network you trust (SPOKD.md, Security).
 - Every connection starts with a handshake that proves both sides have the key (HMAC-SHA256), and every message after it is signed.
   A message that was changed on the way is refused.
 - Messages are **signed, not encrypted**: someone on your network can read the data and the results, but not change them.
 - The beacon the hub sends is signed and dated; a spoke ignores one older than 60 s.
 - Received files are checked (sha256) in a temporary folder before they replace anything, and no path may leave the work folder.
-- The hub accepts commands (`run`, `status`, `stop`) only from its own Mac (127.0.0.1). A spoke dials the hub and opens no TCP port
+- The hub accepts commands (`run`, `status`, `stop`, `code`) only from its own Mac (127.0.0.1). A spoke dials the hub and opens no TCP port
   to the network; it only listens for the signed beacon on UDP 8141 while it looks for the hub.
 - Nothing asks for or stores the Mac's password: `sudo` asks for it itself, once, during a spoke install.
 

@@ -130,10 +130,15 @@ fn (mut r MtRig) start(log string, args ...string) !&os.Process {
 
 // start_with is start for any program.
 fn (mut r MtRig) start_with(log string, prog string, args ...string) !&os.Process {
+	return r.start_at(r.dir + '/home', log, prog, ...args)
+}
+
+// start_at is start_with with another HOME: another Mac.
+fn (mut r MtRig) start_at(home string, log string, prog string, args ...string) !&os.Process {
 	mut p := os.new_process('/bin/sh')
 	p.set_args(['-c', 'exec "\$0" "\$@" >>"\$LOG" 2>&1 </dev/null', prog, ...args])
 	mut env := os.environ()
-	env['HOME'] = r.dir + '/home'
+	env['HOME'] = home
 	env['LOG'] = '${r.dir}/${log}'
 	p.set_environment(env)
 	p.set_work_folder(r.dir + '/app')
@@ -143,7 +148,12 @@ fn (mut r MtRig) start_with(log string, prog string, args ...string) !&os.Proces
 
 // cmd runs the program to its end and returns what it printed; code is the exit code expected.
 fn (r &MtRig) cmd(code int, args ...string) string {
-	out := os.exec(['/usr/bin/env', 'HOME=${r.dir}/home', '${r.dir}/bin/spokd', ...args])
+	return r.cmd_at(r.dir + '/home', code, ...args)
+}
+
+// cmd_at is cmd with another HOME: another Mac.
+fn (r &MtRig) cmd_at(home string, code int, args ...string) string {
+	out := os.exec(['/usr/bin/env', 'HOME=${home}', '${r.dir}/bin/spokd', ...args])
 	assert out.exit_code == code, '${args}: ${out.output}'
 	return out.output.trim_space()
 }
@@ -363,33 +373,41 @@ fn test_main_the_spoke_follows_the_file_of_the_hub() {
 }
 
 fn test_main_code_goes_to_a_new_mac() {
-	home := os.home_dir()
-	dir := mt_dir() + '/join'
-	os.mkdir_all(dir)!
-	os.setenv('HOME', dir, true)
-	defer {
-		os.setenv('HOME', home, true)
-		os.rmdir_all(dir) or {}
+	mut r := mt_rig()!
+	other := r.dir + '/newmac' // the HOME of the new Mac
+	// 1. no hub: `code` says so; a code that is not 6 digits is refused before anything is asked
+	assert r.cmd(1, 'code').contains('no hub'), 'no hub runs yet'
+	for bad in ['12345', '1234567', 'abcdef', '0123456789abcdef'.repeat(4)] {
+		out := r.cmd_at(other, 1, 'join', '--hub', '127.0.0.1:${r.ports[0]}', bad)
+		assert out.contains('not a code') && !out.contains(bad), out
 	}
-	code := '0123456789abcdef'.repeat(4)
-	for bad in ['', 'xyz', code[2..], code + '00', 'g' + code[1..]] {
-		main_join([bad]) or {
-			assert err.msg().contains('not a code')
-			assert bad == '' || !err.msg().contains(bad), 'the code is shown'
-			continue
-		}
-		assert false, 'accepted: ${bad}'
-	}
-	assert !os.exists(dir + '/.spokd/key')
-	main_join([' ' + code.to_upper() + '\n'])!
-	assert key_load_or_create()!.hex() == code
-	main_join([code])! // the same again is no trouble
-	main_join(['ff' + code[2..]]) or {
-		assert err.msg().contains('another code')
-		assert key_load_or_create()!.hex() == code
-		return
-	}
-	assert false, 'the key was replaced'
+	assert r.cmd(1, 'join', '--hub').contains('--hub needs an address')
+	mut hub := r.start('hub.log', 'hub')!
+	r.says('hub.log', 'hub connected')
+	key := os.read_bytes(r.dir + '/home/.spokd/key')!
+	// 2. the code: 6 digits and one line; the key is never shown
+	out := r.cmd(0, 'code')
+	lines := out.split_into_lines()
+	code := lines[0]
+	assert lines.len == 2 && pair_code_ok(code) && lines[1].contains('spokd join ${code}'), out
+	assert !out.contains(key.hex())
+	// 3. a wrong code says how many tries are left; then the right one, with the address, stores the key
+	wrong := if code == '000000' { '000001' } else { '000000' }
+	assert r.cmd_at(other, 1, 'join', '--hub', '127.0.0.1:${r.ports[0]}', wrong).contains('wrong code: 9 tries left')
+	joined := r.cmd_at(other, 0, 'join', '--hub', '127.0.0.1:${r.ports[0]}', code)
+	assert joined.contains('joined the hub at 127.0.0.1:${r.ports[0]}') && !joined.contains(key.hex()), joined
+	assert os.read_bytes(other + '/.spokd/key')! == key
+	// 4. used: a second Mac with the same code is refused
+	assert r.cmd_at(r.dir + '/third', 1, 'join', '--hub', '127.0.0.1:${r.ports[0]}', code).contains('no code open')
+	// 5. a new code, no address: the new Mac hears the beacon (on the test's own find port)
+	code2 := r.cmd(0, 'code').split_into_lines()[0]
+	found := r.cmd_at(r.dir + '/fourth', 0, 'join', code2)
+	assert found.contains(':${r.ports[0]}'), found
+	assert os.read_bytes(r.dir + '/fourth/.spokd/key')! == key
+	hub.signal_term()
+	hub.wait()
+	assert hub.code == 0
+	assert r.left() == ''
 }
 
 fn test_main_options_and_errors() {
@@ -436,15 +454,22 @@ fn test_main_install_with_a_fake_sudo() {
 	assert no.exit_code == 1 && no.output.contains('not a code'), no.output
 	assert !os.exists(r.dir + '/sudo.log') && !os.exists(home + '/.spokd/bin')
 
-	// 2. the code typed: the key, the program, the plist, then the steps (the first bootstrap fails and is tried again)
-	code := '0123456789abcdef'.repeat(4)
-	yes := r.install(prog, code + '\n', '--hub', '10.0.0.2', '--name', 'm1')
+	// 2. the code typed: the key from the hub at --hub (another HOME: another Mac), the program, the plist, then the steps
+	// (the first bootstrap fails and is tried again)
+	hub_home := r.dir + '/hubhome'
+	hub_at := '127.0.0.1:${r.ports[0]}'
+	mut hub := r.start_at(hub_home, 'hub.log', prog, 'hub')!
+	r.says('hub.log', 'hub connected')
+	code := r.cmd_at(hub_home, 0, 'code').split_into_lines()[0]
+	yes := r.install(prog, code + '\n', '--hub', hub_at, '--name', 'm1')
+	hub.signal_term()
+	hub.wait()
 	println(yes.output)
 	assert yes.exit_code == 0, yes.output
 	assert !yes.output.contains(code), 'the code is shown'
 	assert yes.output.contains('log: ${home}/.spokd/logs/spoke.log')
 	assert yes.output.contains('sudo launchctl bootout system/com.spokd.spoke; sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist')
-	assert os.read_bytes(home + '/.spokd/key')!.hex() == code
+	assert os.read_bytes(home + '/.spokd/key')! == os.read_bytes(hub_home + '/.spokd/key')!
 	installed := home + '/.spokd/bin/spokd'
 	assert os.read_bytes(installed)! == os.read_bytes(prog)!
 	sudo := os.read_lines(r.dir + '/sudo.log')!
@@ -456,7 +481,7 @@ fn test_main_install_with_a_fake_sudo() {
 	println(lint.output.trim_space())
 	assert lint.exit_code == 0
 	plist := os.read_file(r.dir + '/installed.plist')!
-	assert plist.contains('<string>${installed}</string>\n\t\t<string>spoke</string>\n\t\t<string>--hub</string>\n\t\t<string>10.0.0.2</string>\n\t\t<string>--name</string>\n\t\t<string>m1</string>\n')
+	assert plist.contains('<string>${installed}</string>\n\t\t<string>spoke</string>\n\t\t<string>--hub</string>\n\t\t<string>${hub_at}</string>\n\t\t<string>--name</string>\n\t\t<string>m1</string>\n')
 	assert os.ls(home + '/.spokd')!.sorted() == ['bin', 'key', 'logs']
 
 	// 3. again, by the installed program itself and with the key there: it is not copied over itself, nothing is asked

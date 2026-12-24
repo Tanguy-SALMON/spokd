@@ -17,9 +17,10 @@ It covers the two moments when you wait:
 On the new Mac, once, as its normal user (not with `sudo`):
 
 1. Copy the `spokd` program to it, for example with AirDrop.
-2. In the Terminal, run `./spokd install`. If the Mac has no join code yet, it asks for it (`spokd code` shows it on the hub; `spokd`
-   never prints it). Then `sudo` asks for the Mac's password; `spokd` itself never reads or keeps it.
-   Options: `--hub <address>` when the broadcast does not reach this Mac, `--name <name>` for another name than the Mac's.
+2. On the hub, run `spokd code` (the hub must be running): it prints a 6-digit code. In the Terminal of the new Mac, run
+   `./spokd install`. If the Mac has no key yet, it asks for that code and gets the key from the hub with it. The code works for one
+   Mac, for 10 wrong tries in all, and until the hub stops (no time limit); a new `spokd code` replaces it. No command prints the key. Then `sudo` asks for the Mac's password; `spokd` itself never reads or keeps it.
+   Options: `--hub <address>` when the broadcast does not reach this Mac (the code is then sent to that hub too), `--name <name>` for another name than the Mac's.
 
 What it does: it puts the program at `~/.spokd/bin/spokd` and installs the LaunchDaemon `/Library/LaunchDaemons/com.spokd.spoke.plist`,
 which runs `spokd spoke` as you, at every start of the Mac, and again whenever it stops. Its log is `~/.spokd/logs/spoke.log`.
@@ -151,7 +152,15 @@ and shows it live, refreshed every second. A percentage is time spent against us
 
 A spoke runs programs that the hub sends, so it must be sure who the hub is.
 
-- The key is created on the hub at installation and is given to a spoke once, as the join code. It is never sent over the network.
+- The key is created on the hub at installation. A new Mac gets it once by pairing with a 6-digit code (`spokd code` on the hub,
+  `spokd join [--hub address] <code>` or `spokd install` on the new Mac): both sides exchange random numbers, the new Mac proves the code
+  (PBKDF2-SHA256, 100000 rounds, salted with both random numbers), and the hub sends the key masked with a value derived from the code,
+  signed, so a false hub is noticed. A code works for one Mac, for 10 wrong tries in all (counted by the hub, whatever the address), and
+  until the hub stops. Without an open code, a pairing connection is closed at once. No command prints the key.
+- **Limit of the 6 digits:** a code is one of a million. Someone who records your local network during a pairing can try them all
+  on his own computer and so work out the key (about 40 hours of one core, far less with many), and then join your hub and send work
+  to your spokes. Pair on a network you trust. If you think a pairing was recorded, make a new key: remove `~/.spokd/key` on every Mac,
+  restart the hub, and pair each spoke again.
 - At each connection, both sides prove that they know it (HMAC-SHA256 on random numbers). Every message is then signed.
 - Messages are signed, not encrypted: someone on your network could read candles and results, but not change them or send work.
 - A spoke gives access to two addresses only: the hub's Candlesourcd, and its own Backtestd API.

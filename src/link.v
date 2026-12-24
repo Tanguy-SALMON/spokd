@@ -139,35 +139,49 @@ fn link_new(mut c net.TcpConn, key []u8, dialer bool) !&Link {
 	}
 }
 
+// link_deadline is the end of a handshake that starts now, a time of time.sys_mono_now: link_handshake_s from now.
+fn link_deadline() u64 {
+	return time.sys_mono_now() + u64(link_handshake_s * time.second)
+}
+
 // link_handshake runs the handshake of one side on c and returns the connection key.
 // Dialer: sends its random, reads the other, sends its proof, checks the proof of the listener.
-// Listener: reads the random of the dialer, sends its own, checks the proof of the dialer, and only then sends its proof.
+// Listener: reads the random of the dialer (link_first), then link_listen.
 // All of it ends within link_handshake_s; the few bytes written always fit in the buffer of a new connection.
 fn link_handshake(mut c net.TcpConn, key []u8, dialer bool) ![]u8 {
-	end := time.sys_mono_now() + u64(link_handshake_s * time.second)
-	c.set_write_timeout(link_handshake_s * time.second)
-	mine := link_random()!
-	mut nd := []u8{}
-	mut nl := []u8{}
-	if dialer {
-		c.write(mine)!
-		nl = link_read_until(mut c, link_nonce_len, end)!
-		nd = mine.clone()
-		c.write(link_proof(key, link_label_dial, nd, nl))!
-		theirs := link_read_until(mut c, link_nonce_len, end)!
-		if !frame_equal(theirs, link_proof(key, link_label_listen, nd, nl)) {
-			return error('link: the listener does not know the key')
-		}
-	} else {
-		nd = link_read_until(mut c, link_nonce_len, end)!
-		nl = mine.clone()
-		c.write(mine)!
-		theirs := link_read_until(mut c, link_nonce_len, end)!
-		if !frame_equal(theirs, link_proof(key, link_label_dial, nd, nl)) {
-			return error('link: the dialer does not know the key')
-		}
-		c.write(link_proof(key, link_label_listen, nd, nl))!
+	end := link_deadline()
+	if !dialer {
+		return link_listen(mut c, key, link_first(mut c, end)!, end)
 	}
+	c.set_write_timeout(link_handshake_s * time.second)
+	nd := link_random()!
+	c.write(nd)!
+	nl := link_read_until(mut c, link_nonce_len, end)!
+	c.write(link_proof(key, link_label_dial, nd, nl))!
+	theirs := link_read_until(mut c, link_nonce_len, end)!
+	if !frame_equal(theirs, link_proof(key, link_label_listen, nd, nl)) {
+		return error('link: the listener does not know the key')
+	}
+	return frame_hmac(key, link_cat([link_label_conn.bytes(), nd, nl]))
+}
+
+// link_first reads the first 32 bytes of a connection just accepted (the random of a dialer, or the mark of a pairing,
+// pair.v), all before `end` (link_deadline), and gives the writes of the handshake the same time.
+fn link_first(mut c net.TcpConn, end u64) ![]u8 {
+	c.set_write_timeout(link_handshake_s * time.second)
+	return link_read_until(mut c, link_nonce_len, end)
+}
+
+// link_listen is the rest of the listening side, the random `nd` of the dialer read: it sends its own random, checks the
+// proof of the dialer, and only then sends its proof. Returns the connection key.
+fn link_listen(mut c net.TcpConn, key []u8, nd []u8, end u64) ![]u8 {
+	nl := link_random()!
+	c.write(nl)!
+	theirs := link_read_until(mut c, link_nonce_len, end)!
+	if !frame_equal(theirs, link_proof(key, link_label_dial, nd, nl)) {
+		return error('link: the dialer does not know the key')
+	}
+	c.write(link_proof(key, link_label_listen, nd, nl))!
 	return frame_hmac(key, link_cat([link_label_conn.bytes(), nd, nl]))
 }
 
@@ -181,6 +195,11 @@ fn link_start(mut c net.TcpConn, key []u8, dialer bool) !&Link {
 		c.close() or {}
 		return error('link: handshake failed: ${err.msg()}')
 	}
+	return link_wrap(mut c, ck, dialer)
+}
+
+// link_wrap makes the Link of a connection whose handshake gave the connection key ck; on failure c is closed.
+fn link_wrap(mut c net.TcpConn, ck []u8, dialer bool) !&Link {
 	return link_new(mut c, ck, dialer) or {
 		c.close() or {}
 		return error('link: ${err.msg()}')
@@ -198,6 +217,20 @@ pub fn link_dial(addr string, key []u8) !&Link {
 // On any failure the connection is closed. Before the proof it reads 64 bytes in all, and allocates nothing large.
 pub fn link_accept(mut c net.TcpConn, key []u8) !&Link {
 	return link_start(mut c, key, false)
+}
+
+// link_accept_after is link_accept when the first 32 bytes `nd` were already read by link_first with the deadline `end`
+// (the hub reads them itself to tell a pairing from a Link). On any failure the connection is closed.
+pub fn link_accept_after(mut c net.TcpConn, key []u8, nd []u8, end u64) !&Link {
+	if key.len == 0 {
+		c.close() or {}
+		return error('link: empty key')
+	}
+	ck := link_listen(mut c, key, nd, end) or {
+		c.close() or {}
+		return error('link: handshake failed: ${err.msg()}')
+	}
+	return link_wrap(mut c, ck, false)
 }
 
 // link_enter registers an emit or a next; an error when the link is closed.

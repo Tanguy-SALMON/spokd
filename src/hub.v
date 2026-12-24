@@ -10,6 +10,7 @@
 // that runs none. When nothing waits, a job held behind a running one is taken back for a place that runs none.
 // Files of `state`: jobs.json (the list and the durations), memo.json (stopped or not, the `after` still to run), logs/, tmp/.
 // The program every spoke keeps running for the pages (`serve` of the configuration, its `serve` connections): serve.v.
+// A new Mac gets the key with the 6-digit code of `spokd code` (the `code` command of a `user` Link), on the network port: pair.v.
 // Tests: src/hub_test.v.
 module main
 
@@ -152,6 +153,7 @@ mut:
 	ps       []string         = ['/bin/ps', '-axo', 'command='] // lists the programs of this Mac; replaced in the tests
 	pages    &Pages           = &Pages{}
 	pages_ln &net.TcpListener = unsafe { nil }
+	pair     &Pairing         = &Pairing{} // the code of `spokd code` (pair.v), guarded by its own mutex
 	threads  []thread
 	own_stop chan bool   = chan bool{cap: 1}
 	air_stop chan bool   = chan bool{cap: 1}
@@ -674,13 +676,26 @@ fn (mut h Hub) accept_loop(mut ln net.TcpListener, key []u8, own bool) {
 	ln.close() or {}
 }
 
-// serve is the life of one connection: the proof of the key, `hello`, then what it is for.
+// serve is the life of one connection: the proof of the key, `hello`, then what it is for. On the network port a new Mac
+// may pair instead (pair.v): it opens with pair_mark where a Link sends its random, and the connection does nothing else.
 fn (mut h Hub) serve(mut c net.TcpConn, key []u8, own bool) {
 	defer {
 		h.conns.done()
 	}
 	from := c.peer_ip() or { '?' }
-	mut l := link_accept(mut c, key) or {
+	end := link_deadline()
+	first := link_first(mut c, end) or {
+		c.close() or {}
+		h.say('connection from ${from} refused: link: handshake failed: ${err.msg()}')
+		return
+	}
+	if !own && frame_equal(first, pair_mark()) {
+		said := pair_listen(mut c, mut h.pair, h.key, end) or { err.msg() }
+		c.close() or {}
+		h.say('${said} (from ${from})')
+		return
+	}
+	mut l := link_accept_after(mut c, key, first, end) or {
 		h.say('connection from ${from} refused: ${err.msg()}')
 		return
 	}
@@ -806,6 +821,9 @@ fn (mut h Hub) user(mut l Link) {
 			'stop' {
 				h.stop_work()
 			}
+			'code' {
+				answer = h.user_code()
+			}
 			'run' {
 				answer = h.user_run(m) or {
 					Msg{
@@ -822,6 +840,21 @@ fn (mut h Hub) user(mut l Link) {
 			}
 		}
 		l.emit(answer) or { return }
+	}
+}
+
+// user_code is `code`: a new 6-digit code for a new Mac (pair.v), `ok` with the code; an earlier code ends.
+fn (mut h Hub) user_code() Msg {
+	code := h.pair.open() or {
+		return Msg{
+			ev:   'error'
+			body: json2.encode(HubWhy{'no code: ${err.msg()}'})
+		}
+	}
+	h.say('a code is open for a new Mac (${pair_tries} tries)')
+	return Msg{
+		ev:   'ok'
+		body: json2.encode(PairCode{code})
 	}
 }
 

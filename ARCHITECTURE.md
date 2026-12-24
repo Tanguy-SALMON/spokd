@@ -45,6 +45,7 @@ mindmap
     Security
       shared key, 32 bytes, in home .spokd key
       handshake proves the key with HMAC
+      pairing: a 6-digit code gives the key to a new Mac
       every message signed, not encrypted
     Work
       kind studies in spokd.json
@@ -171,7 +172,7 @@ flowchart TD
   CURL["curl install.sh | sh<br/>on a spoke Mac"] --> CHECK["install.sh<br/>Darwin, arm64, macOS 11+, not root, a terminal"]
   CHECK -- "download over https" --> DIST
   CHECK --> SUM["sha256 matches SHA256SUMS<br/>and spokd starts"]
-  SUM --> INST["spokd install<br/>join code, sudo password"]
+  SUM --> INST["spokd install<br/>6-digit code, sudo password"]
   INST --> LD["/Library/LaunchDaemons/com.spokd.spoke.plist<br/>spokd spoke as the user"]
   HB["tools/build.sh on the main Mac"] --> IH["spokd install hub<br/>in the app folder, no sudo"]
   IH --> LA["~/Library/LaunchAgents/com.spokd.hub.plist<br/>spokd hub --config absolute path"]
@@ -186,11 +187,11 @@ flowchart TD
   `dist`. Refuses uncommitted changes in `src/` or `v.mod` unless dry (or `SPOKD_RELEASE_DIRTY=1`); `SPOKD_RELEASE_OUT=dir` also copies the
   files there.
 - **`install.sh`**: refuses a non-macOS system, a Mac without an Apple chip, macOS below `MIN_MACOS` (11), root, and a run without a
-  terminal (it asks the code and the password on `/dev/tty`). Downloads `SHA256SUMS` and `spokd` from
+  terminal (it asks the 6-digit code and the password on `/dev/tty`). Downloads `SHA256SUMS` and `spokd` from
   `https://raw.githubusercontent.com/Tanguy-SALMON/spokd/dist` (https only), checks the sha256, checks that `spokd` starts (prints its
   usage), then runs `spokd install` with the arguments given after `sh -s --`. `SPOKD_DIST_URL` replaces the address, for tests.
-- **`spokd install [--hub address] [--name name]`** (spoke): refuses root and a Mac with the hub service; asks the join code when
-  `~/.spokd/key` is missing; copies itself to `~/.spokd/bin/spokd`; writes the plist; then three sudo steps: install the plist
+- **`spokd install [--hub address] [--name name]`** (spoke): refuses root and a Mac with the hub service; asks the 6-digit code when
+  `~/.spokd/key` is missing and pairs with the hub at `--hub`, or the sender of the first well-formed beacon (`pair.v`); copies itself to `~/.spokd/bin/spokd`; writes the plist; then three sudo steps: install the plist
   (root:wheel 644), `launchctl bootout system/com.spokd.spoke` (may fail), `launchctl bootstrap system` (retried for up to 10 s). The
   daemon runs `spokd spoke` as the user with `HOME`, a fixed `PATH`, RunAtLoad and KeepAlive. Running it again replaces the install.
 - **`spokd install hub [--config path]`** (hub): refuses root and a Mac with the spoke daemon; loads the configuration and keeps its
@@ -208,6 +209,7 @@ flowchart TD
 | `src/place.v` | the places of one Mac: ask, receive and hold the next job, run, ship results while the next runs |
 | `src/jobs.v` | the list of work, pure logic: waiting, held, running, done, failed; longest first; lost; save and load |
 | `src/link.v` | one TCP connection: key handshake, signed frames, timeouts (5 s handshake, 10 s stall, 30 s write) |
+| `src/pair.v` | pairing: the 6-digit code of the hub (10 tries, one Mac), the exchange that gives the key to a new Mac |
 | `src/frame.v` | the signed message: length, HMAC-SHA256 (CommonCrypto), head JSON, data; 8 MB at most |
 | `src/relay.v` | byte relays: candles (spoke 127.0.0.1:port to hub to Candlesourcd), pages (hub 127.0.0.1:port to the Backtestd API of the Mac with the fewest requests in progress) |
 | `src/files.v` | sha256 lists with a cache (`.spokd-sha.json`), missing files, 1 MB pieces, safe paths, checked install |
@@ -254,7 +256,7 @@ Main Mac (hub):
 | `~/.spokd/logs/hub.log` | the hub service's own output |
 | `<app folder>/spokd.json` | the configuration; its folder is the root of the work |
 | `<app folder>/.spokd-sha.json` | sha256 cache of the needed files |
-| `~/.spokd/key` | the shared key, mode 600 (never print it, except with `spokd code`) |
+| `~/.spokd/key` | the shared key, mode 600; never printed (a new Mac gets it by pairing, `spokd code`) |
 | `~/.spokd/hub/port` | the port of the running hub, read by `run`, `status`, `stop` |
 | `~/.spokd/hub/jobs.json`, `memo.json` | the list, usual durations, paused flag, `after` still to run |
 | `~/.spokd/hub/logs/` | output of `build`, `list`, `dir-<n>`, `after` (`.out`, `.err`) |
@@ -284,8 +286,8 @@ Spoke:
 | `spokd install [--hub address] [--name name]` | spoke, once | the spoke as a LaunchDaemon (section 5); usually through `install.sh` |
 | `spokd hub [--config path]` | hub | the hub in a terminal, until Ctrl-C (refused when a hub already answers) |
 | `spokd spoke [--hub address] [--name name] [--places n]` | spoke | a spoke in a terminal; needs the key first |
-| `spokd code` | hub | prints the join code (creates the key when missing) |
-| `spokd join <code>` | spoke | stores the code; refuses to replace another one |
+| `spokd code` | hub | asks the running hub for a new 6-digit code (one Mac, 10 wrong tries, until the hub stops); replaces an earlier one |
+| `spokd join [--hub address] <code>` | spoke | pairs with the hub (address, or found by its beacon) and stores its key; refuses to replace another key |
 | `spokd run <kind> [id ...]` | hub | build, list and share the work, or only those ids; also ends a stop |
 | `spokd status` | hub | live screen every second; printed once when not a terminal |
 | `spokd stop` | hub | stops every program on every Mac; the jobs wait for the next `run` |

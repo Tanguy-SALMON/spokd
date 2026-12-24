@@ -1,12 +1,13 @@
 // install.v: the two installs of SPOKD.md section 1 ("Add a Mac", "The hub as a service") and section 4; PLAN.md "Commands".
 // `spokd install [--hub address] [--name name]`, once on a spoke Mac by its normal user: `spokd spoke` starts with the system,
 // restarts when it dies (a LaunchDaemon with KeepAlive, running as that user), and the spoke keeps the Mac awake on the power
-// adapter (spoke.v, spoke_keep_awake). Order: refuse root and a Mac with the hub service, the key (as `join`), the program in
+// adapter (spoke.v, spoke_keep_awake). Order: refuse root and a Mac with the hub service, the key (as `join`: the 6-digit code
+// typed, the hub at --hub or found by its beacon), the program in
 // ~/.spokd/bin, the plist in ~/.spokd, then the three sudo steps. sudo asks the password itself on the terminal: this program
 // never reads or stores a password.
 // `spokd install hub [--config path]`, once on the main Mac by its normal user, no sudo: `spokd hub` runs as a LaunchAgent of
 // that user (gui/<uid>, from the login on, again when it stops). Order: refuse root and a Mac with the spoke daemon, load the
-// configuration (kept as an absolute path), refuse a hub started by hand, the key (as `code`), the program in ~/.spokd/bin, the plist in
+// configuration (kept as an absolute path), refuse a hub started by hand, the key (made as `spokd hub` makes it), the program in ~/.spokd/bin, the plist in
 // ~/Library/LaunchAgents, then launchctl bootout and bootstrap. One Mac has one of the two: the hub already works as a spoke.
 // The plist texts and the launchctl commands come from pure functions (install_plist, install_steps, install_hub_plist,
 // install_hub_steps), so the tests check them without loading anything. Tests: src/install_test.v; the real program with a
@@ -60,8 +61,12 @@ type InstallRun = fn (args []string) int
 fn main_install(opt map[string]string) ! {
 	install_refuse_root(os.getuid(), 'spokd install', 'it asks for the password itself')!
 	install_refuse_hub(os.home_dir())!
+	if 'hub' in opt && opt['hub'] == '' {
+		return error('--hub needs an address')
+	}
 	if !os.exists(main_dir('key')) {
-		main_join([])! // reads the code from the keyboard, never prints it
+		// the code from the keyboard, never printed; --hub is the hub to pair with too
+		main_pair(opt['hub'] or { '' }, os.input_opt('code: ') or { '' }, config_default_find_port)!
 	}
 	user := install_user()!
 	println(install_run(os.home_dir(), user, opt, install_terminal)!)
@@ -270,7 +275,7 @@ fn main_install_hub(opt map[string]string) ! {
 	if install_hub_by_hand(install_hub_answers, install_ask, os.getuid()) {
 		return error('a hub started by hand runs on this Mac: stop it (Ctrl-C in its terminal), then run `spokd install hub` again')
 	}
-	key_load_or_create()! // as `spokd code`, never printed
+	key_load_or_create()! // as `spokd hub` makes it, never printed
 	println(install_hub_run(os.home_dir(), cfg, os.getuid(), os.getenv('PATH'), install_terminal)!)
 }
 
@@ -403,7 +408,7 @@ fn install_hub_steps(uid int, plist string) []InstallStep {
 fn install_hub_done(prog string, cfg string, log string, plist string, uid int) string {
 	return 'installed: ${prog} runs `hub --config ${cfg}` from your login on, and again when it stops
 log: ${log}
-a spoke gets the code from `spokd code` on this Mac; on the other Mac, `spokd install` asks for it
+a new Mac needs a 6-digit code: `spokd code` on this Mac gives one; on the other Mac, `spokd install` asks for it
 macOS may ask once whether spokd may find devices on the local network: allow it, or the spokes cannot reach the hub (System Settings, Privacy & Security, Local Network)
 to remove it: launchctl bootout gui/${uid}/${install_hub_label}; rm ${plist}'
 }
