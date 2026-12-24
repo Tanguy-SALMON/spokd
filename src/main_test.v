@@ -32,6 +32,19 @@ esac
 exit 0
 '
 
+// A fake launchctl for `spokd install hub` (DIR = the folder of the test): it records each command and loads nothing.
+// print: the service runs (a pid) when the file lc.pid exists, else it is not loaded. bootout fails (nothing loaded); the
+// first bootstrap fails, as when the old job is leaving, the next ones keep the plist for plutil.
+const mt_fake_launchctl = '#!/bin/sh
+echo "\$*" >> DIR/launchctl.log
+case "\$1" in
+print) [ -e DIR/lc.pid ] || exit 113; printf "%s = {\\n\\tstate = running\\n\\tpid = 4242\\n}\\n" "\$2";;
+bootout) exit 3;;
+bootstrap) [ -e DIR/lc.boot ] || { : > DIR/lc.boot; exit 5; }; cp "\$3" DIR/agent.plist;;
+esac
+exit 0
+'
+
 // MtRig is the temporary folder: src/, tools/ and bin/spokd (the program), app/ (the fake app), home/ and one log per program.
 struct MtRig {
 	dir string
@@ -87,8 +100,12 @@ fn mt_rig() !MtRig {
 	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[7]}'")!
 	mt_swap(dir + '/src/hub.v', "'/bin/ps', '-axo', 'command='", "'/usr/bin/true'")!
 	mt_swap(dir + '/src/install.v', "install_sudo = '/usr/bin/sudo'", "install_sudo = '${dir}/fakesudo'")!
+	mt_swap(dir + '/src/install.v', "install_hub_launchctl = '/bin/launchctl'", "install_hub_launchctl = '${dir}/fakelaunchctl'")!
+	mt_swap(dir + '/src/install.v', 'spoke := install_plist_file', "spoke := '${dir}/spoke.plist'")!
 	os.write_file(dir + '/fakesudo', mt_fake_sudo.replace('DIR', dir))!
 	os.chmod(dir + '/fakesudo', 0o755)!
+	os.write_file(dir + '/fakelaunchctl', mt_fake_launchctl.replace('DIR', dir))!
+	os.chmod(dir + '/fakelaunchctl', 0o755)!
 	built := os.exec([dir + '/tools/build.sh'])
 	if built.exit_code != 0 {
 		return error('the program does not build: ${built.output}')
@@ -381,7 +398,8 @@ fn test_main_options_and_errors() {
 		}
 	}
 	for args in [[]string{}, ['nothing'], ['install', 'x'], ['install', '--places', '3'],
-		['status', 'x'], ['run'], ['join', 'a', 'b']] {
+		['install', 'hub', 'x'], ['install', 'hub', '--name', 'm1'], ['install', 'hub', '--hub',
+			'h'], ['status', 'x'], ['run'], ['join', 'a', 'b']] {
 		if _ := main_command(args) {
 			assert false, '${args}'
 		}
@@ -448,5 +466,73 @@ fn test_main_install_with_a_fake_sudo() {
 	bad := r.install(prog, '')
 	assert bad.exit_code == 1 && bad.output.contains('cannot copy the plist'), bad.output
 	assert os.read_lines(r.dir + '/sudo.log')!.len == n + 1
+	assert r.left() == ''
+}
+
+fn test_main_install_hub_with_a_fake_launchctl() {
+	mut r := mt_rig()!
+	home := r.dir + '/home'
+	prog := r.dir + '/bin/spokd'
+	cfg := r.dir + '/app/spokd.json'
+	agent := home + '/Library/LaunchAgents/com.spokd.hub.plist'
+	uid := os.getuid()
+	// 1. refused before anything is written: the spoke service is here, the configuration is missing, an unknown option
+	os.write_file(r.dir + '/spoke.plist', '')!
+	assert r.cmd(1, 'install', 'hub', '--config', cfg).contains('runs the spoke service')
+	os.rm(r.dir + '/spoke.plist')!
+	assert r.cmd(1, 'install', 'hub', '--config', r.dir + '/none.json').contains('none.json')
+	assert r.cmd(1, 'install', 'hub', '--hub', '10.0.0.2').contains('unknown option "--hub"')
+	assert !os.exists(home + '/.spokd') && !os.exists(home + '/Library')
+	assert !os.exists(r.dir + '/launchctl.log')
+
+	// 2. no hub runs: the key, the program, the log, the plist, then bootout (fails, ignored) and bootstrap (tried again)
+	out := r.cmd(0, 'install', 'hub', '--config', r.dir + '/app/../app/spokd.json')
+	println(out)
+	key := os.read_bytes(home + '/.spokd/key')!.hex()
+	assert key.len == 64 && !out.contains(key), 'the key is shown'
+	installed := home + '/.spokd/bin/spokd'
+	assert os.read_bytes(installed)! == os.read_bytes(prog)!
+	assert out.contains('log: ${home}/.spokd/logs/hub.log') && os.is_file(home + '/.spokd/logs/hub.log')
+	assert out.contains('to remove it: launchctl bootout gui/${uid}/com.spokd.hub; rm ${agent}')
+	assert os.read_lines(r.dir + '/launchctl.log')! == [
+		'bootout gui/${uid}/com.spokd.hub',
+		'bootstrap gui/${uid} ${agent}',
+		'bootstrap gui/${uid} ${agent}',
+	]
+	lint := os.exec(['/usr/bin/plutil', '-lint', r.dir + '/agent.plist'])
+	println(lint.output.trim_space())
+	assert lint.exit_code == 0
+	plist := os.read_file(agent)!
+	assert plist == os.read_file(r.dir + '/agent.plist')!
+	assert plist.contains('<string>${installed}</string>\n\t\t<string>hub</string>\n\t\t<string>--config</string>\n\t\t<string>${cfg}</string>\n')
+	assert plist.contains('<key>WorkingDirectory</key>\n\t<string>${r.dir}/app</string>')
+	assert plist.contains('<key>PATH</key>\n\t\t<string>${os.getenv('PATH')}</string>')
+
+	// 3. a spoke install on this Mac is refused in one line; sudo is never called
+	no := r.install(prog, '')
+	assert no.exit_code == 1 && no.output.trim_space().split_into_lines().len == 1, no.output
+	assert no.output.contains('hub already works as a spoke') && !os.exists(r.dir + '/sudo.log')
+
+	// 4. a hub started by hand: refused, nothing changed; when launchd says the service runs, it is reinstalled
+	mut hub := r.start('hub.log', 'hub')!
+	r.says('hub.log', 'hub connected')
+	n := os.read_lines(r.dir + '/launchctl.log')!.len
+	t := os.stat(agent)!.mtime
+	assert r.cmd(1, 'install', 'hub', '--config', cfg).contains('started by hand')
+	assert os.read_lines(r.dir + '/launchctl.log')![n..] == ['print gui/${uid}/com.spokd.hub']
+	assert os.stat(agent)!.mtime == t
+	os.write_file(r.dir + '/lc.pid', '')!
+	again := os.exec(['/usr/bin/env', 'HOME=${home}', installed, 'install', 'hub', '--config',
+		cfg])
+	assert again.exit_code == 0, again.output
+	assert os.read_lines(r.dir + '/launchctl.log')![n + 1..] == [
+		'print gui/${uid}/com.spokd.hub',
+		'bootout gui/${uid}/com.spokd.hub',
+		'bootstrap gui/${uid} ${agent}',
+	]
+	assert os.ls(home + '/.spokd/bin')! == ['spokd'] && os.ls(home + '/Library/LaunchAgents')! == ['com.spokd.hub.plist']
+	hub.signal_term()
+	hub.wait()
+	assert hub.code == 0
 	assert r.left() == ''
 }

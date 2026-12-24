@@ -1,10 +1,16 @@
-// install.v: `spokd install [--hub address] [--name name]` (SPOKD.md section 1 "Add a Mac", section 4; PLAN.md "Commands").
-// Run once on a spoke Mac by its normal user. It makes `spokd spoke` start with the system, restart when it dies (a
-// LaunchDaemon with KeepAlive, running as that user), and the spoke keeps the Mac awake on the power adapter (spoke.v,
-// spoke_keep_awake). Order: refuse root, the key (as `join`), the program in ~/.spokd/bin, the plist in ~/.spokd, then the
-// three sudo steps. sudo asks the password itself on the terminal: this program never reads or stores a password.
-// The plist text and the sudo commands come from pure functions (install_plist, install_steps), so the tests check them
-// without running anything privileged. Tests: src/install_test.v; the real program with a fake sudo in src/main_test.v.
+// install.v: the two installs of SPOKD.md section 1 ("Add a Mac", "The hub as a service") and section 4; PLAN.md "Commands".
+// `spokd install [--hub address] [--name name]`, once on a spoke Mac by its normal user: `spokd spoke` starts with the system,
+// restarts when it dies (a LaunchDaemon with KeepAlive, running as that user), and the spoke keeps the Mac awake on the power
+// adapter (spoke.v, spoke_keep_awake). Order: refuse root and a Mac with the hub service, the key (as `join`), the program in
+// ~/.spokd/bin, the plist in ~/.spokd, then the three sudo steps. sudo asks the password itself on the terminal: this program
+// never reads or stores a password.
+// `spokd install hub [--config path]`, once on the main Mac by its normal user, no sudo: `spokd hub` runs as a LaunchAgent of
+// that user (gui/<uid>, from the login on, again when it stops). Order: refuse root and a Mac with the spoke daemon, load the
+// configuration (kept as an absolute path), refuse a hub started by hand, the key (as `code`), the program in ~/.spokd/bin, the plist in
+// ~/Library/LaunchAgents, then launchctl bootout and bootstrap. One Mac has one of the two: the hub already works as a spoke.
+// The plist texts and the launchctl commands come from pure functions (install_plist, install_steps, install_hub_plist,
+// install_hub_steps), so the tests check them without loading anything. Tests: src/install_test.v; the real program with a
+// fake sudo and a fake launchctl in src/main_test.v.
 module main
 
 import os
@@ -26,6 +32,15 @@ const install_path_env = '/usr/bin:/bin:/usr/sbin:/sbin' // PATH of the spoke: l
 // The log of the spoke. Job logs are folders logs/<name of the spoke> (spoke.v), so that name is refused as a spoke name.
 const install_log_name = 'spoke.log'
 
+// The hub as a service of the user (a LaunchAgent: no sudo, it runs while the user is logged in).
+const install_hub_label = 'com.spokd.hub'
+const install_hub_launchctl = '/bin/launchctl' // without sudo: the job belongs to the user (gui/<uid>)
+// The log of the hub, next to logs/hub/ (the job logs of the hub's own places): a spoke cannot take this name either.
+const install_hub_log_name = 'hub.log'
+
+// install_names_refused: a spoke with one of these names would mix its job logs (logs/<name>) with the hub's or a log file.
+const install_names_refused = ['', jobs_hub_name, install_log_name, install_hub_log_name]
+
 // bootout may return before the old job is gone: bootstrap is tried again, every 0.5 s for up to 10 s.
 const install_retry_ms = 500
 const install_retries = 20
@@ -43,7 +58,8 @@ type InstallRun = fn (args []string) int
 
 // main_install is `spokd install`: the real home, the real user, the real sudo.
 fn main_install(opt map[string]string) ! {
-	install_refuse_root(os.getuid())!
+	install_refuse_root(os.getuid(), 'spokd install', 'it asks for the password itself')!
+	install_refuse_hub(os.home_dir())!
 	if !os.exists(main_dir('key')) {
 		main_join([])! // reads the code from the keyboard, never prints it
 	}
@@ -55,7 +71,7 @@ fn main_install(opt map[string]string) ! {
 // print. run executes the sudo commands.
 fn install_run(home string, user string, opt map[string]string, run InstallRun) !string {
 	name := opt['name'] or { '' }
-	if 'name' in opt && name in ['', jobs_hub_name, install_log_name] {
+	if 'name' in opt && name in install_names_refused {
 		return error('a spoke cannot be named "${name}"')
 	}
 	if 'hub' in opt && opt['hub'] == '' {
@@ -77,10 +93,24 @@ fn install_run(home string, user string, opt map[string]string, run InstallRun) 
 	return install_done(prog, log)
 }
 
-// install_refuse_root: launchd would run the spoke as root, and ~/.spokd would be root's.
-fn install_refuse_root(uid int) ! {
+// install_refuse_root: launchd would run the program as root, and ~/.spokd would be root's. cmd is the command, why the end
+// of the message.
+fn install_refuse_root(uid int, cmd string, why string) ! {
 	if uid == 0 {
-		return error('run `spokd install` as the normal user of this Mac, not as root (not with sudo): it asks for the password itself')
+		return error('run `${cmd}` as the normal user of this Mac, not as root (not with sudo): ${why}')
+	}
+}
+
+// install_hub_plist_file is the plist of the hub service in the home `home`.
+fn install_hub_plist_file(home string) string {
+	return os.join_path(home, 'Library', 'LaunchAgents', '${install_hub_label}.plist')
+}
+
+// install_refuse_hub: on the Mac of the hub service, the hub already works as a spoke (its own places); a second spoke there
+// would run the same jobs twice over in the same folders.
+fn install_refuse_hub(home string) ! {
+	if os.exists(install_hub_plist_file(home)) {
+		return error('this Mac runs the hub service (${install_hub_plist_file(home)}): the hub already works as a spoke here; `spokd install` is for the other Macs')
 	}
 }
 
@@ -224,4 +254,156 @@ fn install_terminal(args []string) int {
 	code := p.code
 	p.close()
 	return code
+}
+
+// ---- the hub as a service ----
+
+// InstallAsk runs a command and returns what it printed, '' when it fails (a function, so tests run none).
+type InstallAsk = fn (args []string) string
+
+// main_install_hub is `spokd install hub`: the real home, the real user, the real launchctl. Every refusal comes before
+// anything is written.
+fn main_install_hub(opt map[string]string) ! {
+	install_refuse_root(os.getuid(), 'spokd install hub', 'the hub is a service of that user')!
+	spoke := install_plist_file // the plist of the spoke install: a Mac has one of the two
+	cfg := install_hub_config(opt['config'] or { 'spokd.json' }, spoke)!
+	if install_hub_by_hand(install_hub_answers, install_ask, os.getuid()) {
+		return error('a hub started by hand runs on this Mac: stop it (Ctrl-C in its terminal), then run `spokd install hub` again')
+	}
+	key_load_or_create()! // as `spokd code`, never printed
+	println(install_hub_run(os.home_dir(), cfg, os.getuid(), os.getenv('PATH'), install_terminal)!)
+}
+
+// install_hub_config refuses a Mac with the spoke daemon (its plist at `spoke`), loads the configuration at `path` and returns
+// its absolute path: the service does not start in the folder of the terminal.
+fn install_hub_config(path string, spoke string) !string {
+	if os.exists(spoke) {
+		return error('this Mac runs the spoke service (${spoke}): remove it first (sudo launchctl bootout system/${install_label}; sudo rm ${spoke}); the hub works as a spoke too')
+	}
+	config_load(path)!
+	return os.real_path(path)
+}
+
+// install_hub_answers: a hub answers on this Mac (the check of main_hub).
+fn install_hub_answers() bool {
+	if mut l := main_dial() {
+		l.close()
+		return true
+	}
+	return false
+}
+
+// install_hub_by_hand: a hub answers and it is not the service (launchd gives the service no pid when it does not run).
+// Reinstalling while the service runs is allowed: bootout stops it, its unfinished jobs go back on its list.
+fn install_hub_by_hand(answers fn () bool, ask InstallAsk, uid int) bool {
+	if !answers() {
+		return false
+	}
+	return install_pid(ask([install_hub_launchctl, 'print', 'gui/${uid}/${install_hub_label}'])) <= 0
+}
+
+// install_pid reads `pid = N` in the output of `launchctl print`; 0 when there is none (not loaded, or not running).
+fn install_pid(text string) int {
+	for line in text.split_into_lines() {
+		t := line.trim_space()
+		if t.starts_with('pid = ') {
+			return t.all_after('pid = ').int()
+		}
+	}
+	return 0
+}
+
+// install_ask runs a command and returns its output; '' when it fails.
+fn install_ask(args []string) string {
+	r := os.exec(args)
+	return if r.exit_code == 0 { r.output } else { '' }
+}
+
+// install_hub_run does the rest for the home `home`, the key being there: the program, the log, the plist in
+// ~/Library/LaunchAgents (temporary name, then renamed), then the launchctl steps for user `uid`. path_env is the PATH of the
+// terminal: the jobs and the `build` step call v, zsh and nice, and launchd gives almost no PATH. It returns the lines to print.
+fn install_hub_run(home string, cfg string, uid int, path_env string, run InstallRun) !string {
+	base := os.join_path(home, '.spokd')
+	prog := install_program(os.executable(), os.join_path(base, 'bin', 'spokd'))!
+	os.mkdir_all(os.join_path(base, 'logs'))!
+	log := os.join_path(base, 'logs', install_hub_log_name)
+	if !os.exists(log) {
+		os.write_file(log, '')!
+	}
+	plist := install_hub_plist_file(home)
+	os.mkdir_all(os.dir(plist))!
+	tmp := '${plist}.tmp-${os.getpid()}'
+	os.write_file(tmp, install_hub_plist(home, prog, cfg, if path_env == '' {
+		install_path_env
+	} else {
+		path_env
+	}))!
+	os.rename(tmp, plist) or {
+		os.rm(tmp) or {}
+		return err
+	}
+	install_apply(install_hub_steps(uid, plist), run, install_retry_ms)!
+	return install_hub_done(prog, cfg, log, plist, uid)
+}
+
+// install_hub_plist is the LaunchAgent: `spokd hub --config cfg` in the folder of the configuration, at the login of the user,
+// started again when it ends.
+fn install_hub_plist(home string, prog string, cfg string, path_env string) string {
+	log := install_xml(os.join_path(home, '.spokd', 'logs', install_hub_log_name))
+	args := [prog, 'hub', '--config', cfg].map('\t\t<string>${install_xml(it)}</string>').join('\n')
+	return '<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${install_hub_label}</string>
+	<key>ProgramArguments</key>
+	<array>
+${args}
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>${install_xml(home)}</string>
+		<key>PATH</key>
+		<string>${install_xml(path_env)}</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>${install_xml(os.dir(cfg))}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>${log}</string>
+	<key>StandardErrorPath</key>
+	<string>${log}</string>
+</dict>
+</plist>
+'
+}
+
+// install_hub_steps are the launchctl commands (no sudo), in order, for the plist at `plist` and the user `uid`.
+fn install_hub_steps(uid int, plist string) []InstallStep {
+	return [
+		InstallStep{
+			what:     'stop the hub service installed before'
+			args:     [install_hub_launchctl, 'bootout', 'gui/${uid}/${install_hub_label}']
+			may_fail: true // not loaded yet
+		},
+		InstallStep{
+			what:  'start the hub service (launchctl bootstrap)'
+			args:  [install_hub_launchctl, 'bootstrap', 'gui/${uid}', plist]
+			retry: true // the old job may still be leaving
+		},
+	]
+}
+
+// install_hub_done is what `spokd install hub` prints at the end.
+fn install_hub_done(prog string, cfg string, log string, plist string, uid int) string {
+	return 'installed: ${prog} runs `hub --config ${cfg}` from your login on, and again when it stops
+log: ${log}
+a spoke gets the code from `spokd code` on this Mac; on the other Mac, `spokd install` asks for it
+macOS may ask once whether spokd may find devices on the local network: allow it, or the spokes cannot reach the hub (System Settings, Privacy & Security, Local Network)
+to remove it: launchctl bootout gui/${uid}/${install_hub_label}; rm ${plist}'
 }

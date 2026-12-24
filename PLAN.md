@@ -19,6 +19,7 @@ One task = one file + its test. A phase starts when every test of the phase befo
 | 4 | Commands | `main.v` | `run`, `status`, `stop`, then `run` continues |
 | 5 | Real test with the M1 | none | same values, speed, cut, stop, pages (one tester per point) |
 | 6 | Commands: `spokd install` (a spoke starts with the Mac, restarts, stays awake) | `install.v` | the plist passes `plutil -lint`; the sudo commands as text; the real program with a fake sudo; caffeinate ends with a spoke killed with -9 |
+| 6 | Commands: `spokd install hub` (the hub as a service of the user, no sudo) | `install.v` | the plist passes `plutil -lint`; the launchctl commands as text; the real program with a fake launchctl: a hub started by hand refused, the service reinstalled, the key never printed; each install refused on the Mac of the other |
 | 6 | pick, growth, clean up | later | as in SPOKD.md, steps 4 and 5 |
 
 ## Contract between the files (frozen: change it here first)
@@ -120,6 +121,13 @@ pub struct SpokeCfg { pub: candles_port int  pages_to string  places int }  // b
 // ~/.spokd/bin/spokd spoke as that user (RunAtLoad, KeepAlive), log ~/.spokd/logs/spoke.log. Pure: the tests run nothing privileged.
 fn install_plist(home string, user string, prog string, opt map[string]string) string
 fn install_steps(tmp string) []InstallStep   // sudo: install root:wheel 644, launchctl bootout (may fail), bootstrap (tried again)
+// `spokd install hub [--config path]`, as the normal user (root refused), no sudo. LaunchAgent com.spokd.hub in
+// ~/Library/LaunchAgents runs ~/.spokd/bin/spokd hub --config <absolute path> in the folder of the configuration (RunAtLoad,
+// KeepAlive), environment HOME and the PATH of the installing terminal, log ~/.spokd/logs/hub.log. Refused: a hub started by
+// hand (it answers and launchctl print gives the service no pid), the spoke daemon installed; `spokd install` is refused where
+// the hub plist is. Spoke names refused: '', hub, spoke.log, hub.log.
+fn install_hub_plist(home string, prog string, cfg string, path_env string) string
+fn install_hub_steps(uid int, plist string) []InstallStep   // launchctl bootout gui/<uid>/com.spokd.hub (may fail), bootstrap gui/<uid> (tried again)
 
 // hub.v
 @[heap] pub struct Hub { ... }

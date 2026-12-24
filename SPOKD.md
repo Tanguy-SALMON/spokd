@@ -29,6 +29,33 @@ To remove it: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /Li
 That is all. The Mac finds the hub by itself, receives the programs it needs, and starts working. It does so again after every restart.
 It needs an Apple chip. It needs no V, no git, no source code and no ssh.
 
+### The hub as a service
+
+On the main Mac, once, as its normal user (no `sudo`), in the folder of the app (for Backtestd: `Backtestd/`):
+
+```
+spokd install hub [--config path]        # path: ./spokd.json when not given
+```
+
+What it does: it checks that the configuration loads and keeps its absolute path, creates the key if there is none (never printed),
+puts the program at `~/.spokd/bin/spokd` and installs the LaunchAgent `~/Library/LaunchAgents/com.spokd.hub.plist`, loaded with
+`launchctl bootstrap gui/<uid>`. It runs `spokd hub --config <absolute path>` in the folder of the configuration, as you, from your
+login on, and again whenever it stops. It runs only while you are logged in (a LaunchAgent, not a LaunchDaemon). Its log is
+`~/.spokd/logs/hub.log` (the job logs of the hub's own places stay in `~/.spokd/logs/hub/`). Its environment is `HOME` and the `PATH` of
+the terminal that ran the install: the jobs and the `build` step call `v`, `zsh` and `nice`, and launchd gives almost no `PATH`.
+Install again after the `PATH` changes. The commands (`spokd status`, `run`, `stop`, `code`) work with it as with a hub in a terminal.
+
+- A hub started by hand (`spokd hub` in a terminal) is refused: stop it first (Ctrl-C), then install. Running the install again while the
+  service runs replaces it (a new program, another configuration): it stops the hub, whose unfinished jobs go back on the list.
+- One Mac has one of the two installs: `spokd install` (spoke) is refused where the hub service is installed, because the hub already
+  works as a spoke, and `spokd install hub` is refused where the spoke service is installed.
+- macOS Local Network privacy applies to it: the hub sends a broadcast and accepts connections from the spokes. macOS may ask once
+  whether spokd may find devices on the local network: allow it, or the spokes cannot reach the hub (System Settings, Privacy &
+  Security, Local Network). Spokd does not work around it.
+- macOS also lists the agent as a background item (a notification when it is added; System Settings, General, Login Items): turned
+  off there, launchd does not start it.
+- To remove it: `launchctl bootout gui/$(id -u)/com.spokd.hub`, then `rm ~/Library/LaunchAgents/com.spokd.hub.plist`.
+
 ### Use it, on the hub
 
 | Command | What it does |
@@ -130,10 +157,12 @@ A spoke runs programs that the hub sends, so it must be sure who the hub is.
 | Mac on the power adapter, screen off | the spoke keeps it awake: it runs `caffeinate -s -w <its pid>`, which ends with the spoke, even killed |
 | Mac on battery | `caffeinate -s` does nothing on battery, so macOS may let it sleep as usual. The spoke does not look at the battery: it takes jobs as on the adapter |
 | Spoke crashes or is killed | launchd starts it again (LaunchDaemon with KeepAlive; launchd waits about 10 s between two starts) |
+| Hub crashes or is killed (installed with `spokd install hub`) | launchd starts it again (LaunchAgent with KeepAlive); it goes on with the list it saves every second. It starts at the login of its user, not before |
 | Network lost, Mac wakes up | the spoke reconnects by itself within a few seconds |
 | Mac restarts | the spoke starts with the system (RunAtLoad). **With FileVault on, someone must first type the password** |
 | Lid closed without an external screen | macOS puts the Mac to sleep. Keep it open, or turn sleep off with `sudo pmset -a disablesleep 1` |
 
+A spoke (`spokd spoke --name`, `spokd install --name`) cannot take a name that would mix its job logs with the hub's or a log file: `hub`, `spoke.log`, `hub.log`, or an empty name.
 The M1 is always plugged in and already set not to sleep on the power adapter. FileVault is on, so it needs its password after a restart.
 
 ## 5. Configuration
