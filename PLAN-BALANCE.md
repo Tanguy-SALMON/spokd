@@ -23,13 +23,27 @@ macOS itself uses to slow the CPU down. The hub reports the same fields for itse
 2. A waiting job goes to the first Mac in that order that has a free place AND may take one.
 3. A Mac may not take a new job when:
    - thermal >= 1 and it has no fan, or thermal >= 2 and it has a fan;
-   - or memory pressure is critical (4), or mem_free_mb < `"min_free_mb"` (default 1024);
+   - or memory pressure is critical (4), or the job does not fit: free memory, less what the running jobs have yet to
+     grow to, is under the peak this job needed last time (see "Memory per job");
    - or it already runs a job and got one less than 5 s ago (the memory of the new job is not visible yet).
 4. A Mac that runs nothing may always take one job unless its pressure is critical or thermal >= 3, so a run never stalls.
 5. Running jobs are never stopped or moved by these rules; they only hold back new ones.
 
 `places` stays the upper limit per Mac. `spokd status` shows per Mac: load, free memory, thermal, fan, and why it is
 held back.
+
+## Memory per job
+
+A fixed free-memory floor is wrong on 8 GB: jobs need from about 150 MB to 2.6 GB (`analog-knn-crypto`). The spoke
+measures the peak memory of each job (the whole process group, once a second) and sends it with the result; the hub keeps
+it next to the usual time of the job and sends it with the next offer. A job never measured counts as 1 GB.
+
+## Nothing left after a job
+
+- When a job ends (done, failed or taken back) its whole process group is ended, and the spoke checks nothing of it lives.
+- When a run ends, the program of "serve" is restarted, so its loaded candles leave memory.
+- macOS frees the memory of an ended process itself. File cache stays: macOS gives it back when asked, and emptying it
+  (`purge`) needs root.
 
 ## Checks
 
