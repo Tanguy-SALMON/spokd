@@ -18,7 +18,8 @@ One task = one file + its test. A phase starts when every test of the phase befo
 | 4 | Spoke | `spoke.v` | hub stopped and started again: the spoke reconnects by itself |
 | 4 | Commands | `main.v` | `run`, `status`, `stop`, then `run` continues |
 | 5 | Real test with the M1 | none | same values, speed, cut, stop, pages (one tester per point) |
-| 6 | `spokd install`, pick, growth, clean up | later | as in SPOKD.md, steps 3 to 5 |
+| 6 | Commands: `spokd install` (a spoke starts with the Mac, restarts, stays awake) | `install.v` | the plist passes `plutil -lint`; the sudo commands as text; the real program with a fake sudo; caffeinate ends with a spoke killed with -9 |
+| 6 | pick, growth, clean up | later | as in SPOKD.md, steps 4 and 5 |
 
 ## Contract between the files (frozen: change it here first)
 
@@ -112,7 +113,13 @@ pub fn relay_page(dial fn () !&Link, to string)                         // spoke
 
 // spoke.v
 pub fn spoke_run(name string, find fn () !string, key []u8, root string, places int, stop chan bool)  // places 0 = as the hub says
+// on macOS it runs `caffeinate -s -w <own pid>` for as long as it lives (none when it cannot start: one line, it works anyway)
 pub struct SpokeCfg { pub: candles_port int  pages_to string  places int }  // body of `config`; port 0 = no candle relay (the hub itself)
+
+// install.v: `spokd install [--hub address] [--name name]`, as the normal user (root refused). LaunchDaemon com.spokd.spoke runs
+// ~/.spokd/bin/spokd spoke as that user (RunAtLoad, KeepAlive), log ~/.spokd/logs/spoke.log. Pure: the tests run nothing privileged.
+fn install_plist(home string, user string, prog string, opt map[string]string) string
+fn install_steps(tmp string) []InstallStep   // sudo: install root:wheel 644, launchctl bootout (may fail), bootstrap (tried again)
 
 // hub.v
 @[heap] pub struct Hub { ... }

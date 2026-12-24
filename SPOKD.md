@@ -14,10 +14,17 @@ It covers the two moments when you wait:
 
 ### Add a Mac
 
-On the new Mac, once:
+On the new Mac, once, as its normal user (not with `sudo`):
 
 1. Copy the `spokd` program to it, for example with AirDrop.
-2. Run `./spokd install`. It asks for the join code, which `spokd code` shows on the hub, and for the Mac's password.
+2. In the Terminal, run `./spokd install`. If the Mac has no join code yet, it asks for it (`spokd code` shows it on the hub; `spokd`
+   never prints it). Then `sudo` asks for the Mac's password; `spokd` itself never reads or keeps it.
+   Options: `--hub <address>` when the broadcast does not reach this Mac, `--name <name>` for another name than the Mac's.
+
+What it does: it puts the program at `~/.spokd/bin/spokd` and installs the LaunchDaemon `/Library/LaunchDaemons/com.spokd.spoke.plist`,
+which runs `spokd spoke` as you, at every start of the Mac, and again whenever it stops. Its log is `~/.spokd/logs/spoke.log`.
+Running `spokd install` again replaces the installed one (a new program, other options).
+To remove it: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist`.
 
 That is all. The Mac finds the hub by itself, receives the programs it needs, and starts working. It does so again after every restart.
 It needs an Apple chip. It needs no V, no git, no source code and no ssh.
@@ -120,11 +127,11 @@ A spoke runs programs that the hub sends, so it must be sure who the hub is.
 
 | Situation | What Spokd does |
 |---|---|
-| Mac plugged in, screen off | the spoke keeps it awake (`caffeinate`), whatever the system setting |
-| Mac on battery | the spoke lets it sleep and takes no new long job |
-| Spoke crashes | macOS restarts it at once (LaunchDaemon with KeepAlive) |
+| Mac on the power adapter, screen off | the spoke keeps it awake: it runs `caffeinate -s -w <its pid>`, which ends with the spoke, even killed |
+| Mac on battery | `caffeinate -s` does nothing on battery, so macOS may let it sleep as usual. The spoke does not look at the battery: it takes jobs as on the adapter |
+| Spoke crashes or is killed | launchd starts it again (LaunchDaemon with KeepAlive; launchd waits about 10 s between two starts) |
 | Network lost, Mac wakes up | the spoke reconnects by itself within a few seconds |
-| Mac restarts | the spoke starts with the system. **With FileVault on, someone must first type the password** |
+| Mac restarts | the spoke starts with the system (RunAtLoad). **With FileVault on, someone must first type the password** |
 | Lid closed without an external screen | macOS puts the Mac to sleep. Keep it open, or turn sleep off with `sudo pmset -a disablesleep 1` |
 
 The M1 is always plugged in and already set not to sleep on the power adapter. FileVault is on, so it needs its password after a restart.

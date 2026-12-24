@@ -21,6 +21,17 @@ echo "result of \$1" > out/\$1/r.txt
 echo "end \$1" >> "\$TALLY"
 '
 
+// A fake sudo for `spokd install` (DIR = the folder of the test): it records each command and runs none. The copy of the
+// plist keeps it for plutil; it fails when the file sudo.fail exists; the first bootstrap fails, as when the old job is leaving.
+const mt_fake_sudo = '#!/bin/sh
+echo "\$*" >> DIR/sudo.log
+case "\$1 \$2" in
+"/usr/bin/install -o") [ -e DIR/sudo.fail ] && exit 4; cp "\$8" DIR/installed.plist;;
+"/bin/launchctl bootstrap") [ -e DIR/sudo.boot ] || { : > DIR/sudo.boot; exit 5; };;
+esac
+exit 0
+'
+
 // MtRig is the temporary folder: src/, tools/ and bin/spokd (the program), app/ (the fake app), home/ and one log per program.
 struct MtRig {
 	dir string
@@ -75,6 +86,9 @@ fn mt_rig() !MtRig {
 	mt_swap(dir + '/src/config.v', 'candles_port = 18122', 'candles_port = ${p[6]}')!
 	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[7]}'")!
 	mt_swap(dir + '/src/hub.v', "'/bin/ps', '-axo', 'command='", "'/usr/bin/true'")!
+	mt_swap(dir + '/src/install.v', "install_sudo = '/usr/bin/sudo'", "install_sudo = '${dir}/fakesudo'")!
+	os.write_file(dir + '/fakesudo', mt_fake_sudo.replace('DIR', dir))!
+	os.chmod(dir + '/fakesudo', 0o755)!
 	built := os.exec([dir + '/tools/build.sh'])
 	if built.exit_code != 0 {
 		return error('the program does not build: ${built.output}')
@@ -242,9 +256,14 @@ fn test_main_hub_spoke_run_status_stop_and_run_again() {
 	r.until('every place works again', fn [r] () bool {
 		return r.tally('start').filter(it[0] == `k`).len == 5
 	})
+	awake := '/usr/bin/caffeinate -s -w ${spoke.pid}'
+	assert mt_procs(awake) == 1
 	assert r.left().count('/logs/m1/') == 3
 	spoke.signal_kill()
 	spoke.wait()
+	r.until('caffeinate ends with the killed spoke', fn [awake] () bool {
+		return mt_procs(awake) == 0
+	})
 	r.until('the programs of the killed spoke are gone', fn [r] () bool {
 		return !r.left().contains('/logs/m1/')
 	})
@@ -361,7 +380,8 @@ fn test_main_options_and_errors() {
 			assert false, '${args}'
 		}
 	}
-	for args in [[]string{}, ['install'], ['status', 'x'], ['run'], ['join', 'a', 'b']] {
+	for args in [[]string{}, ['nothing'], ['install', 'x'], ['install', '--places', '3'],
+		['status', 'x'], ['run'], ['join', 'a', 'b']] {
 		if _ := main_command(args) {
 			assert false, '${args}'
 		}
@@ -371,4 +391,62 @@ fn test_main_options_and_errors() {
 fn test_main_screen_fits_the_terminal() {
 	assert main_screen('a\nb\nc', 3) == 'a\nb\nc'
 	assert main_screen('a\nb\nc\nd', 3) == 'a\nb\n... 2 more lines'
+}
+
+// mt_procs counts the programs whose command line is exactly `command`.
+fn mt_procs(command string) int {
+	return os.exec(['/bin/ps', '-axo', 'command=']).output.split_into_lines().filter(it.trim_space() == command).len
+}
+
+// install runs `spokd install` with the code given on its input ('' = an empty input) and returns what it printed.
+fn (r &MtRig) install(prog string, code string, args ...string) os.Result {
+	return os.exec(['/usr/bin/env', 'HOME=${r.dir}/home', '/bin/sh', '-c',
+		'c=\$1; shift; printf "%s" "\$c" | exec "\$0" install "\$@"', prog, code, ...args])
+}
+
+fn test_main_install_with_a_fake_sudo() {
+	mut r := mt_rig()!
+	home := r.dir + '/home'
+	prog := r.dir + '/bin/spokd'
+	// 1. no code on this Mac and none typed: nothing is written, sudo is never called
+	no := r.install(prog, '')
+	assert no.exit_code == 1 && no.output.contains('not a code'), no.output
+	assert !os.exists(r.dir + '/sudo.log') && !os.exists(home + '/.spokd/bin')
+
+	// 2. the code typed: the key, the program, the plist, then the steps (the first bootstrap fails and is tried again)
+	code := '0123456789abcdef'.repeat(4)
+	yes := r.install(prog, code + '\n', '--hub', '10.0.0.2', '--name', 'm1')
+	println(yes.output)
+	assert yes.exit_code == 0, yes.output
+	assert !yes.output.contains(code), 'the code is shown'
+	assert yes.output.contains('log: ${home}/.spokd/logs/spoke.log')
+	assert yes.output.contains('sudo launchctl bootout system/com.spokd.spoke; sudo rm /Library/LaunchDaemons/com.spokd.spoke.plist')
+	assert os.read_bytes(home + '/.spokd/key')!.hex() == code
+	installed := home + '/.spokd/bin/spokd'
+	assert os.read_bytes(installed)! == os.read_bytes(prog)!
+	sudo := os.read_lines(r.dir + '/sudo.log')!
+	assert sudo.len == 4 && sudo[0].starts_with('/usr/bin/install -o root -g wheel -m 644 ${home}/.spokd/')
+	assert sudo[1..] == ['/bin/launchctl bootout system/com.spokd.spoke',
+		'/bin/launchctl bootstrap system /Library/LaunchDaemons/com.spokd.spoke.plist',
+		'/bin/launchctl bootstrap system /Library/LaunchDaemons/com.spokd.spoke.plist']
+	lint := os.exec(['/usr/bin/plutil', '-lint', r.dir + '/installed.plist'])
+	println(lint.output.trim_space())
+	assert lint.exit_code == 0
+	plist := os.read_file(r.dir + '/installed.plist')!
+	assert plist.contains('<string>${installed}</string>\n\t\t<string>spoke</string>\n\t\t<string>--hub</string>\n\t\t<string>10.0.0.2</string>\n\t\t<string>--name</string>\n\t\t<string>m1</string>\n')
+	assert os.ls(home + '/.spokd')!.sorted() == ['bin', 'key', 'logs']
+
+	// 3. again, by the installed program itself and with the key there: it is not copied over itself, nothing is asked
+	t := os.stat(installed)!.mtime
+	again := r.install(installed, '')
+	assert again.exit_code == 0, again.output
+	assert os.stat(installed)!.mtime == t && os.ls(home + '/.spokd/bin')! == ['spokd']
+
+	// 4. a sudo step that fails: exit code 1, the step named, nothing after it
+	os.write_file(r.dir + '/sudo.fail', '')!
+	n := os.read_lines(r.dir + '/sudo.log')!.len
+	bad := r.install(prog, '')
+	assert bad.exit_code == 1 && bad.output.contains('cannot copy the plist'), bad.output
+	assert os.read_lines(r.dir + '/sudo.log')!.len == n + 1
+	assert r.left() == ''
 }

@@ -87,7 +87,7 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		logs:   os.join_path(base, 'logs', folder)
 		places: places
 	}
-	mut awake := spoke_keep_awake() // before any socket is opened: a child inherits the open sockets
+	awake := spoke_keep_awake(name) // before any socket is opened: a child inherits the open sockets
 	proc_guard_update(0) // same reason
 	os.rmdir_all(s.tmp) or {} // left by a crash; absent is the normal case
 	mut stopped := false
@@ -102,8 +102,11 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		s.candles.close() or {}
 	}
 	os.rmdir_all(s.tmp) or {}
-	awake.signal_kill()
-	awake.wait()
+	if mut a := awake {
+		a.signal_kill() // still ours: not reaped before, so its number was not given to another program
+		a.wait()
+		a.close()
+	}
 }
 
 // spoke_stopped tells whether stop has a value or is closed; it never waits. The value is consumed: the caller must end.
@@ -123,12 +126,28 @@ fn spoke_nap(stop chan bool) bool {
 	return false
 }
 
-// spoke_keep_awake starts `caffeinate -s -w <this program>`: this Mac does not sleep while it is plugged in and this
-// program lives. It ends by itself when this program dies, even killed.
-fn spoke_keep_awake() &os.Process {
-	mut p := os.new_process('/usr/bin/caffeinate')
+// spoke_keep_awake starts `caffeinate -s -w <this program>` on macOS: this Mac does not sleep while it is on the power
+// adapter (-s) and this program lives. It ends by itself when this program dies, even killed with -9 (-w). It reads
+// /dev/null, not the terminal, and holds no pipe of ours; the caller kills and reaps it at the end. none when it cannot
+// start: the spoke says so in one line and works anyway.
+fn spoke_keep_awake(name string) ?&os.Process {
+	$if !macos {
+		return none
+	}
+	exe := '/usr/bin/caffeinate'
+	if !os.is_executable(exe) {
+		eprintln('spoke ${name}: cannot keep this Mac awake: no ${exe}; working anyway')
+		return none
+	}
+	mut p := os.new_process(exe)
 	p.set_args(['-s', '-w', os.getpid().str()])
+	p.set_stdin_path('/dev/null')
 	p.run()
+	if p.pid <= 0 { // never signal or wait for -1: that means every process
+		eprintln('spoke ${name}: cannot keep this Mac awake: ${exe} does not start ${p.err}; working anyway')
+		p.close()
+		return none
+	}
 	return p
 }
 

@@ -2,8 +2,10 @@
 //   hub, spoke          run until Ctrl-C (or TERM, or the end of the terminal), then stop their programs and leave.
 //   run, status, stop   talk to the hub that runs on this Mac: one `user` Link on 127.0.0.1.
 //   code, join          show the key on the hub, store it on a spoke.
+//   install             on a spoke, once: start `spokd spoke` with the system, again when it dies (install.v).
 // Folders: ~/.spokd/key (config.v), ~/.spokd/hub (the state of hub.v, and `port`: where the running hub listens, so the
-// commands need no configuration), ~/.spokd/work (the root of a spoke).
+// commands need no configuration), ~/.spokd/work (the root of a spoke), ~/.spokd/bin/spokd and ~/.spokd/logs/spoke.log
+// (the installed spoke and its log, install.v).
 // Every error is one line on the error output, with exit code 1.
 // Tests: src/main_test.v (the real program: a hub, a spoke, the commands).
 module main
@@ -19,7 +21,8 @@ const main_usage = 'usage:
   spokd status                                                 what every Mac is doing
   spokd stop                                                   stop the work; the next run goes on with it
   spokd code                                                   on the hub: the code that a new Mac asks for
-  spokd join <code>                                            on a new Mac: store the code'
+  spokd join <code>                                            on a new Mac: store the code
+  spokd install [--hub address] [--name name]                  on a new Mac, once: the spoke starts with the Mac'
 
 // Time a spoke listens for the hub before it tries again: the hub calls every 2 s. A stop is not seen while it listens.
 const main_find_s = 3
@@ -68,6 +71,9 @@ fn main_command(args []string) ! {
 		}
 		'join' {
 			main_join(rest)!
+		}
+		'install' {
+			main_install(main_options(rest, ['hub', 'name'])!)!
 		}
 		'status', 'stop', 'code' {
 			if rest.len > 0 {
