@@ -327,6 +327,10 @@ fn test_spoke_alive_every_second_without_work() {
 	assert worst < 1.9
 	a := json2.decode[SpokeAlive](h.last_body())!
 	assert a.load > 0 && a.mem_free_mb > 0 && a.jobs.len == 0
+	// the metrics of PLAN-BALANCE.md: this Mac as metrics_fixed and the sysctls read it
+	fan, total := metrics_fixed()
+	assert a.metrics.mem_total_mb == total && a.metrics.fan == fan && a.metrics.cores > 0
+	assert a.metrics.pressure in [1, 2, 4] && a.metrics.thermal >= 0 && a.metrics.mem_free_mb > 0
 	assert h.uses('live') == 1 && h.uses('place') == 2
 	assert h.hellos.all(it.name == 'm1' && it.places == 2 && it.cores > 0)
 	assert sh_children('caffeinate -s -w ${os.getpid()}') == 1

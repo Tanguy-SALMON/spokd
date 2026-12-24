@@ -33,12 +33,16 @@ fn view_main_state() View {
 				]
 			},
 			ViewMac{
-				name:   'm1'
-				places: 2
-				load:   7.4
-				cores:  8
-				gap_s:  0.1
-				jobs:   [
+				name:        'm1'
+				places:      2
+				load:        7.4
+				cores:       8
+				gap_s:       0.1
+				mem_free_mb: 812
+				thermal:     1
+				no_fan:      true
+				held:        'hot (thermal 1, no fan)'
+				jobs:        [
 					ViewJob{
 						id:      'opening-fade'
 						seconds: 4
@@ -73,9 +77,11 @@ fn test_view_full_state_exact_text() {
 	want := [
 		'studies   61 done   1 failed   30 left',
 		'hub   2 jobs   load 7.9/10   idle 0.0 s',
+		'       free 0 MB   thermal 0   fan',
 		'       scalper-v3     23 s   ~92 %   writing by-symbol',
 		'       volume-spike   11 s   ~40 %   loading SPY',
 		'm1    2 jobs   load 7.4/8    idle 0.1 s',
+		'       free 812 MB   thermal 1   no fan   held: hot (thermal 1, no fan)',
 		'       opening-fade    4 s   ~55 %   loading IWM',
 		'       new-kind        3 s   new     first run',
 		'm2    away since 14:02',
@@ -102,8 +108,8 @@ fn test_view_sixty_jobs_fit_the_width() {
 	}
 	v := View{ kind: 'studies', done: 60, left: 0, macs: [ViewMac{ name: 'hub', cores: 4, load: 3.0, jobs: jobs }] }
 	lines := view_text(v, 40).split('\n')
-	assert lines.len == 62, 'lines: ${lines.len}'
-	assert lines[2] == '       j00   1 s   ~50 %   x', 'line 3: ${lines[2]}'
+	assert lines.len == 63, 'lines: ${lines.len}'
+	assert lines[3] == '       j00   1 s   ~50 %   x', 'line 4: ${lines[3]}'
 	for l in lines {
 		assert l.runes().len <= 40, 'too long (${l.runes().len}): ${l}'
 	}
@@ -139,6 +145,7 @@ fn test_view_removes_control_characters() {
 	want := [
 		'studies   0 done   0 failed   0 left',
 		'hub   2 jobs   load 1.0/4   idle 0.0 s',
+		'       free 0 MB   thermal 0   fan',
 		'       x   1 s   ~50 %   [31mredok',
 		'       y   1 s   ~50 %',
 	].join('\n')
@@ -163,6 +170,7 @@ fn test_view_estimate_above_99_percent_stays_99() {
 	want := [
 		'studies   0 done   0 failed   0 left',
 		'hub   5 jobs   load 1.0/4   idle 0.0 s',
+		'       free 0 MB   thermal 0   fan',
 		'       exact           100 s   ~99 %   a',
 		'       slow            250 s   ~99 %   b',
 		'       absurd   1000000000 s   ~99 %   c',
@@ -180,4 +188,33 @@ fn test_view_estimate_extremes() {
 	assert view_estimate(ViewJob{ seconds: -3, usual: 5 }) == '~0 %'
 	assert view_estimate(ViewJob{ seconds: 99.9, usual: 100 }) == '~99 %'
 	assert view_estimate(ViewJob{ seconds: 3, usual: 0 }) == 'new'
+}
+
+// test_view_balance_text checks the line the status shows under each Mac for the load balancer (W5 of PLAN-BALANCE.md):
+// free memory, thermal level, fan or no fan always; the memory pressure when not normal; why it is held back when it is.
+// A spoke of an older version (no metrics) shows thermal 0 and fan.
+fn test_view_balance_text() {
+	quiet := ViewMac{
+		name:        'm1'
+		cores:       8
+		load:        1.0
+		mem_free_mb: 1934
+		pressure:    1
+	}
+	assert view_balance_text(quiet) == 'free 1934 MB   thermal 0   fan'
+	busy := ViewMac{
+		...quiet
+		thermal:  1
+		no_fan:   true
+		pressure: 2
+		held:     'hot (thermal 1, no fan)'
+	}
+	assert view_balance_text(busy) == 'free 1934 MB   thermal 1   no fan   pressure 2   held: hot (thermal 1, no fan)'
+	lines := view_text(View{ kind: 'studies', macs: [busy] }, 200).split_into_lines()
+	assert lines[1] == 'm1   0 jobs   load 1.0/8   idle 0.0 s', 'the header is unchanged'
+	assert lines[2] == '       free 1934 MB   thermal 1   no fan   pressure 2   held: hot (thermal 1, no fan)'
+	away := view_text(View{ macs: [ViewMac{ ...busy, away_since: '14:02' }] }, 200).split_into_lines()
+	assert away.len == 2 && away[1] == 'm1   away since 14:02', 'a Mac that is away shows no metrics'
+	// a reason from the network is cleaned like every other text
+	assert !view_text(View{ macs: [ViewMac{ ...busy, held: 'a\x1b[31mb' }] }, 200).contains('\x1b')
 }

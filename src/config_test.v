@@ -49,6 +49,7 @@ fn test_config_defaults_and_root() {
 	assert k.env.len == 0
 	assert c.serve.run == '' && c.serve.needs.len == 0, 'no "serve": no program to serve'
 	assert c.candles_copy == CandlesCopy{}, 'a file without "candles_copy" loads: no copy'
+	assert c.priority.len == 0, 'a file without "priority" loads: the spokes, then the hub'
 }
 
 // config_test_copy: the minimal file with a "candles_copy" made of the three required fields and `extra` (',"k":v...' or '').
@@ -246,6 +247,8 @@ fn test_config_wrong_types_are_refused() {
 		'{"places":{"hub":2},"kinds":{"k":{"run":"x","env":{"A":1},"needs":[],"results":[]}}}',
 		'[1,2]',
 		'{"places":{"hub":2},"kinds":',
+		'{"places":{"hub":2},"kinds":{},"priority":"m1"}',
+		'{"places":{"hub":2},"kinds":{},"priority":["m1",2]}',
 	]
 	for i, text in bad {
 		p := config_test_write('bad${i}', text)
@@ -467,4 +470,36 @@ fn config_test_key_race(round int) ! {
 		assert k.len == 32
 	}
 	assert os.ls(os.join_path(home, '.spokd'))! == ['key']
+}
+
+// test_config_priority: the optional "priority" (PLAN-BALANCE.md) is read in its order.
+fn test_config_priority() {
+	p := config_test_write('priority', config_test_min.all_before_last('}') +
+		',"priority":["Tanguys-Macbook","m1","hub"]}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	c := config_load(p)!
+	assert c.priority == ['Tanguys-Macbook', 'm1', 'hub']
+}
+
+// test_config_cleanup: the optional "cleanup" (PLAN-BALANCE.md, W6) is one command; absent it is empty; not a string is refused.
+fn test_config_cleanup() {
+	p := config_test_write('cleanup', config_test_min.all_before_last('}') +
+		',"cleanup":"zsh -c \'echo freed\'"}')
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	assert config_load(p)!.cleanup == "zsh -c 'echo freed'"
+	q := config_test_write('cleanup-none', config_test_min)
+	assert config_load(q)!.cleanup == ''
+	os.rmdir_all(os.dir(q)) or {}
+	b := config_test_write('cleanup-bad', config_test_min.all_before_last('}') + ',"cleanup":["x"]}')
+	config_load(b) or {
+		assert err.msg().contains('cleanup'), err.msg()
+		os.rmdir_all(os.dir(b)) or {}
+		return
+	}
+	os.rmdir_all(os.dir(b)) or {}
+	assert false, 'a cleanup that is not a string was accepted'
 }

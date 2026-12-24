@@ -29,11 +29,13 @@ pub mut:
 	usual    f64    // seconds of the last good run, 0 = unknown
 }
 
-// Jobs is the whole list plus the memory of how long each job usually takes.
+// Jobs is the whole list plus the memory of how long each job usually takes and the peak memory it needed (MB, measured
+// by the spoke, PLAN-BALANCE.md "Memory per job"; absent in a list saved by an older hub = never measured).
 pub struct Jobs {
 pub mut:
 	all   []Job
 	usual map[string]f64
+	peak  map[string]int
 }
 
 // jobs_active tells if a state still has to be worked on or is being worked on.
@@ -111,8 +113,8 @@ fn jobs_longer(a f64, b f64) bool {
 	return a > b
 }
 
-// take hands the longest waiting job to `mac` (held, attempt + 1). A spoke never gets a hub_only job.
-pub fn (mut j Jobs) take(mac string, is_hub bool, now f64) ?Job {
+// jobs_next is the index of the longest waiting job a Mac may take, or -1. A spoke never gets a hub_only job.
+fn (j &Jobs) jobs_next(is_hub bool) int {
 	mut best := -1
 	for i, x in j.all {
 		if x.state != .waiting || (x.hub_only && !is_hub) {
@@ -122,6 +124,21 @@ pub fn (mut j Jobs) take(mac string, is_hub bool, now f64) ?Job {
 			best = i
 		}
 	}
+	return best
+}
+
+// peek is the job take would hand out now, without taking it: the hub asks balance.v where it goes first.
+pub fn (j &Jobs) peek(is_hub bool) ?Job {
+	i := j.jobs_next(is_hub)
+	if i < 0 {
+		return none
+	}
+	return j.all[i]
+}
+
+// take hands the longest waiting job to `mac` (held, attempt + 1). A spoke never gets a hub_only job.
+pub fn (mut j Jobs) take(mac string, is_hub bool, now f64) ?Job {
+	best := j.jobs_next(is_hub)
 	if best < 0 {
 		return none
 	}
@@ -167,6 +184,14 @@ pub fn (mut j Jobs) finished(id string, att int, ok bool, why string, seconds f6
 		j.all[i].why = why
 	}
 	return true
+}
+
+// note_peak keeps the peak memory a job needed, for its next run (balance.v need_mb). 0 or less = not measured: the
+// peak of an earlier run is kept.
+pub fn (mut j Jobs) note_peak(id string, mb int) {
+	if mb > 0 {
+		j.peak[id] = mb
+	}
 }
 
 // released gives a held job back (the spoke said it had not started it). Other attempts or states: ignored.

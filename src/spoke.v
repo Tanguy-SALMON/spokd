@@ -49,14 +49,17 @@ pub:
 	copy_port        int
 	copy_mode        string // "shadow" or "local" (the router, candles.v)
 	copy_max_body_mb int    // largest local answer the router buffers
+	cleanup          string // spokd.json "cleanup": run after each job, in the background (cleanup.v); '' = none, or an older hub
 }
 
-// SpokeAlive is the body of `alive` from a spoke.
+// SpokeAlive is the body of `alive` from a spoke. load and mem_free_mb stay for a hub of an older version; metrics is new
+// (PLAN-BALANCE.md): an older spoke sends none, and its zero value holds nothing back (MacMetrics).
 struct SpokeAlive {
 	load        f64
 	mem_free_mb int
 	jobs        []PlaceJob
 	gap_s       f64
+	metrics     MacMetrics
 }
 
 // Spoke is what the threads of one spoke share. addr, round and links are guarded by mu, never held during a wait.
@@ -80,6 +83,7 @@ mut:
 	pages        int     // the set of page slots that may dial (serve_pages); 0 = none
 	pages_seq    int     // the last set given out
 	copy         &CopyLocal = unsafe { nil } // the copy of Candlesourcd (copy.v); it outlives the rounds
+	cleanup      &Cleanup   = unsafe { nil } // the cleanup after each job (cleanup.v); it outlives the rounds, nil on the hub
 }
 
 // spoke_run lends this Mac to the hub until `stop` gets a value or is closed; it returns when its programs are stopped and
@@ -98,8 +102,12 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		places: places
 	}
 	s.copy = copy_local_new(name, s.logs)
+	if name != jobs_hub_name { // the hub never runs the cleanup (PLAN-BALANCE.md)
+		s.cleanup = cleanup_new(name, s.logs)
+	}
 	awake := spoke_keep_awake(name) // before any socket is opened: a child inherits the open sockets
 	proc_guard_update(0) // same reason
+	metrics_fixed() // same reason: system_profiler, once per program
 	os.rmdir_all(s.tmp) or {} // left by a crash; absent is the normal case
 	mut stopped := false
 	for !stopped {
@@ -113,6 +121,9 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		s.candles.close() or {}
 	}
 	s.copy.finish() // kept through lost hubs (D-5), stopped with spokd
+	if !isnil(s.cleanup) {
+		s.cleanup.finish() // a cleanup still running is stopped with spokd, whole group
+	}
 	os.rmdir_all(s.tmp) or {}
 	if mut a := awake {
 		a.signal_kill() // still ours: not reaped before, so its number was not given to another program
@@ -212,6 +223,10 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	round := s.begin(addr)
 	mut p := places_new(s.root, s.tmp, s.logs)
 	p.name = s.name
+	if !isnil(s.cleanup) {
+		s.cleanup.set(cfg.cleanup) // the command of this hub; '' from a hub that has none or is older
+		p.cleanup = s.cleanup
+	}
 	p.work(fn [mut s, round] () !&Link {
 		return link_dial(s.hub(round)!, s.key)
 	}, cfg.places)
@@ -408,15 +423,19 @@ fn (mut s Spoke) open_candles(port int) ! {
 	C.fcntl(s.candles.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
 }
 
-// spoke_alive makes the message `alive`: load, free memory, running jobs, idle time between two jobs.
-fn spoke_alive(mut p Places) Msg {
+// spoke_alive makes the message `alive`: load, free memory, running jobs with their memory (one ps call when a job
+// runs, place.v sample_memory), idle time between two jobs, and the metrics of this Mac for the choice of the hub.
+fn spoke_alive(mut p Places, mut sensor MetricsSensor) Msg {
+	mm := sensor.read(place_now())
+	p.sample_memory()
 	return Msg{
 		ev:   'alive'
 		body: json2.encode(SpokeAlive{
-			load:        spoke_load()
-			mem_free_mb: spoke_mem_free_mb()
+			load:        mm.load
+			mem_free_mb: mm.mem_free_mb
 			jobs:        p.jobs()
 			gap_s:       p.gap()
+			metrics:     mm
 		})
 	}
 }
@@ -426,13 +445,14 @@ fn spoke_alive(mut p Places) Msg {
 fn spoke_talk(mut l Link, mut p Places, lost chan string, stop chan bool) bool {
 	step := u64(spoke_alive_ms * time.millisecond)
 	mut due := time.sys_mono_now()
+	mut sensor := MetricsSensor{} // thermal read now, then every 5 s
 	for lost.len == 0 {
 		if spoke_stopped(stop) {
 			return true
 		}
 		now := time.sys_mono_now()
 		if now >= due {
-			l.emit(spoke_alive(mut p)) or {
+			l.emit(spoke_alive(mut p, mut sensor)) or {
 				l.close() // wakes the reader
 				return false
 			}

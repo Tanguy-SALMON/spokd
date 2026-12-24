@@ -309,3 +309,43 @@ fn test_to_release_never_offers_a_hub_only_job_to_a_spoke() ! {
 	assert n.id == 'n'
 	assert j.to_release('m2')?.id == 'n'
 }
+
+// test_peek_is_what_take_gives checks that peek names the job take hands out, and changes nothing.
+fn test_peek_is_what_take_gives() {
+	mut j := Jobs{}
+	j.add('k', ['a', 'b', 'c'])
+	j.usual['b'] = 50
+	j.usual['c'] = 10
+	p := j.peek(false) or { panic('none') }
+	assert p.id == 'a' // never measured counts as longest
+	assert j.all.all(it.state == .waiting)
+	t := j.take('m1', false, 1.0) or { panic('none') }
+	assert t.id == p.id
+	assert (j.peek(false) or { panic('none') }).id == 'b'
+	j.finished('a', t.att, false, 'boom', 1.0, false) // back for the hub only
+	assert (j.peek(false) or { panic('none') }).id == 'b'
+	assert (j.peek(true) or { panic('none') }).id == 'a'
+	mut empty := Jobs{}
+	assert empty.peek(true) == none
+}
+
+// test_peak_kept_and_saved checks the peak memory beside the usual time: 0 keeps the earlier one, it is saved, and a
+// list saved by an older hub (no "peak") loads with none.
+fn test_peak_kept_and_saved() {
+	mut j := Jobs{}
+	j.note_peak('a', 2600)
+	j.note_peak('a', 0)
+	j.note_peak('a', -1)
+	assert j.peak['a'] == 2600
+	j.note_peak('a', 150)
+	assert j.peak['a'] == 150
+	path := os.join_path(os.temp_dir(), 'spokd-jobs-peak-${os.getpid()}.json')
+	defer {
+		os.rm(path) or {}
+	}
+	j.save(path)!
+	assert jobs_load(path)!.peak['a'] == 150
+	os.write_file(path, '{"all":[],"usual":{"a":3.5}}')!
+	old := jobs_load(path)!
+	assert old.usual['a'] == 3.5 && old.peak.len == 0
+}

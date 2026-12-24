@@ -102,6 +102,10 @@ fn mt_rig() !MtRig {
 	mt_swap(dir + '/src/config.v', 'candles_port = 18122', 'candles_port = ${p[6]}')!
 	mt_swap(dir + '/src/config.v', "pages_to = '127.0.0.1:8102'", "pages_to = '127.0.0.1:${p[7]}'")!
 	mt_swap(dir + '/src/hub.v', "'/bin/ps', '-axo', 'command='", "'/usr/bin/true'")!
+	// the commands are tested here, not balance.v (hub_test.v): no 5 s rule, and a job never measured needs 1 MB, so the
+	// free memory of this Mac never holds a place back
+	mt_swap(dir + '/src/balance.v', 'const balance_settle_s = 5.0', 'const balance_settle_s = 0.0')!
+	mt_swap(dir + '/src/balance.v', 'const balance_default_need_mb = 1024', 'const balance_default_need_mb = 1')!
 	mt_swap(dir + '/src/install.v', "install_sudo = '/usr/bin/sudo'", "install_sudo = '${dir}/fakesudo'")!
 	mt_swap(dir + '/src/install.v', "install_hub_launchctl = '/bin/launchctl'", "install_hub_launchctl = '${dir}/fakelaunchctl'")!
 	mt_swap(dir + '/src/install.v', 'spoke := install_plist_file', "spoke := '${dir}/spoke.plist'")!

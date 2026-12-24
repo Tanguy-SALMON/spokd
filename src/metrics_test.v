@@ -2,6 +2,7 @@
 module main
 
 import os
+import time
 
 // test_thermal_parse_reads_the_level checks every level notifyutil prints.
 fn test_thermal_parse_reads_the_level() {
@@ -66,9 +67,51 @@ fn test_readers_on_this_mac() {
 	assert p in [1, 2, 4]
 	t := metrics_read_thermal()
 	assert t >= 0 && t < 10
-	ps := os.exec(['/bin/ps', '-axo', 'pgid=,rss=', '-p', os.getpid().str()])
-	assert ps.exit_code == 0
-	assert metrics_group_rss_mb(ps.output, os.getpid()) >= 0
+}
+
+// test_group_rss_measures_a_real_group checks the one ps call of sample_memory on a real process group: a group that
+// holds 64 MB more reads at least 48 MB more; an unknown group reads 0. It fails when the parser or the ps arguments
+// read nothing (a sum of 0) or the wrong group.
+fn test_group_rss_measures_a_real_group() {
+	log := os.join_path(os.temp_dir(), 'spokd-metrics-rss-${os.getpid()}.log')
+	defer {
+		os.rm(log) or {}
+	}
+	// two processes in one group: a shell and a child holding 64 MB of written memory (perl is in every macOS)
+	mut p := proc_start('perl -e \'my \$x = "x" x (64*1024*1024); sleep 30\' & sleep 30', os.temp_dir(),
+		map[string]string{}, log)!
+	defer {
+		p.stop()
+	}
+	mut got := 0
+	for _ in 0 .. 100 {
+		r := os.exec(metrics_ps[..])
+		assert r.exit_code == 0
+		got = metrics_group_rss_mb(r.output, p.pid)
+		if got >= 48 {
+			break
+		}
+		time.sleep(50 * time.millisecond)
+	}
+	assert got >= 48, 'group ${p.pid} reads ${got} MB'
+	assert got < 1024, 'group ${p.pid} reads ${got} MB'
+	r := os.exec(metrics_ps[..])
+	assert metrics_group_rss_mb(r.output, 999999) == 0
+}
+
+// test_sensor_reads_thermal_every_5_s checks that the thermal level is read at the first call and then only once 5 s
+// have passed (notifyutil is a child process), and that fan and memory come from metrics_fixed.
+fn test_sensor_reads_thermal_every_5_s() {
+	mut s := MetricsSensor{}
+	a := s.read(100.0)
+	assert s.thermal_at == 100.0
+	s.read(104.9)
+	assert s.thermal_at == 100.0
+	s.read(105.0)
+	assert s.thermal_at == 105.0
+	fan, total := metrics_fixed()
+	assert a.fan == fan && a.mem_total_mb == total && total > 1024
+	assert a.pressure in [1, 2, 4] && a.cores > 0
 }
 
 // test_read_fan_matches_the_model checks the fan reader against the Model Name read here.

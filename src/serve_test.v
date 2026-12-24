@@ -259,12 +259,42 @@ fn test_serve_none_without_the_entry_and_none_on_the_hub_itself() {
 	time.sleep(1500 * time.millisecond)
 	assert r.links() == 0, 'no program to serve: no page Link'
 	assert st_ask(r.cfg.pages_port, '/a') == ''
-	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{0, '', 0, false, 0, '', 0}
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{0, '', 0, false, 0, '', 0, ''}
 	assert !os.exists(r.dir + '/pids')
 	r.end_spoke()
 	r.finish()
 	mut s := st_rig('own', 'exec sleep 600')!
 	assert s.hub.spoke_cfg(PlaceHello{ name: 'hub', cores: 2 }, true).serve == false, 'the hub runs its own app'
-	assert s.hub.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{s.cfg.candles_port, s.cfg.pages_to, 0, true, 0, '', 0}
+	assert s.hub.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{s.cfg.candles_port, s.cfg.pages_to, 0, true, 0, '', 0, ''}
 	s.finish()
+}
+
+// test_serve_the_program_is_restarted_once_when_a_run_ends checks W4 of PLAN-BALANCE.md: when the last job of a run is
+// done, the hub sends `serve` with a new count of ended runs, and the spoke restarts its program once (the old one is
+// stopped), so the candles it loaded leave memory. Nothing places a job here: the run is set by hand on the list.
+fn test_serve_the_program_is_restarted_once_when_a_run_ends() {
+	mut r := st_rig('runend', 'sh bin/prog.sh ${os.real_path(os.temp_dir())}/spokd-serve-runend-${os.getpid()}')!
+	r.begin()
+	assert st_wait(10, fn [r] () bool {
+		return r.pids().len == 1
+	})
+	mut h := r.hub
+	h.add('jobs', ['x'])!
+	time.sleep(2500 * time.millisecond) // a beat sees the run going
+	assert r.pids().len == 1, 'restarted while the run goes on'
+	h.mu.lock()
+	for mut j in h.jobs.all {
+		j.state = .done
+	}
+	h.mu.unlock()
+	assert st_wait(5, fn [r] () bool {
+		return r.pids().len == 2
+	}), 'not restarted when the run ended'
+	first := r.pids()[0]
+	assert !st_alive(first), 'the old program still lives'
+	time.sleep(3 * time.second)
+	assert r.pids().len == 2, 'restarted more than once'
+	assert st_alive(r.pids()[1])
+	r.end_spoke()
+	r.finish()
 }

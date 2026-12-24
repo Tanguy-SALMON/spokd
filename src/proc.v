@@ -218,6 +218,17 @@ fn (mut p Proc) stop_wait(ms int) bool {
 	return true
 }
 
+// end_group is called once the leader has ended (wait returned): a child it left behind in its process group (a `cmd &`,
+// a helper that outlived it) is stopped like stop does, TERM then KILL after 2 s. Returns true when nothing of the group
+// lives any more (PLAN-BALANCE.md "Nothing left after a job"). An empty group is not signalled: its number may already
+// belong to another program.
+pub fn (mut p Proc) end_group() bool {
+	if p.group_alive() {
+		p.stop()
+	}
+	return !p.group_alive()
+}
+
 // stop sends TERM to the whole group, then KILL to what is still there after 2 s, and returns
 // once the group is empty. Safe to call twice, from another thread than wait(), and after the end
 // (children that outlived the leader are still stopped).

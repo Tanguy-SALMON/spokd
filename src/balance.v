@@ -2,7 +2,8 @@
 // the caller passes the time (`now`, in seconds) and the metrics each Mac last sent in `alive`.
 // Order: the Macs listed in `priority` (spokd.json) in list order, then the unlisted ones, then the hub unless listed.
 // A Mac with a free place takes the job unless balance_hold gives a reason; running jobs are never stopped or moved.
-// MacMetrics is defined in metrics.v. Tests: src/balance_test.v.
+// MacMetrics is defined in metrics.v. Used by hub.v (may_give, look_release, view). Tests: src/balance_test.v, and
+// through the real hub in src/hub_test.v.
 module main
 
 // A job never measured counts as 1 GB (PLAN-BALANCE.md, "Memory per job").
@@ -26,12 +27,14 @@ const balance_settle_s = 5.0
 // BalanceMac is what the hub knows of one Mac when it chooses where a waiting job goes.
 pub struct BalanceMac {
 pub:
-	name        string
-	metrics     MacMetrics
-	free_places int // places with no job and no held job
-	running     int // jobs running now on this Mac
-	last_given  f64 // time (s) the last job was given to it, 0 = never
-	pending_mb  int // what its running jobs have yet to grow to (MB)
+	name         string
+	metrics      MacMetrics
+	free_places  int // places with no job and no held job
+	ahead_places int // places that run a job and may hold the next one behind it
+	running      int // jobs running now on this Mac (or held by a place that runs nothing: about to run)
+	last_given   f64 // time (s) the last job was given to it, 0 = never
+	pending_mb   int // what its running jobs have yet to grow to (MB), never negative
+	settle_s     f64 = balance_settle_s // rule 3; the hub passes its own (a test shortens it)
 }
 
 // balance_rank gives the order of a Mac: its index in `priority` when listed, then every unlisted Mac
@@ -100,10 +103,67 @@ pub fn balance_hold(m BalanceMac, need_mb int, now f64) string {
 	if mm.mem_total_mb > 0 && mm.mem_free_mb - m.pending_mb < need {
 		return 'memory: ${mm.mem_free_mb - m.pending_mb} MB free after running jobs, job needs ${need} MB'
 	}
-	if now - m.last_given < balance_settle_s {
+	// last_given 0 = never given: a monotonic clock may be under 5 s just after the Mac starts
+	if m.last_given > 0 && now - m.last_given < m.settle_s {
 		return 'job given ${now - m.last_given:.1f} s ago'
 	}
 	return ''
+}
+
+// balance_still is what a running job has yet to grow to: its expected need less what it holds now, never negative.
+fn balance_still(need_mb int, now_mb int) int {
+	return if need_mb > now_mb { need_mb - now_mb } else { 0 }
+}
+
+// balance_choose returns the Mac whose free place gets the waiting job: balance_pick, or, when no Mac of `macs` runs
+// anything, the first Mac by rank with a free place (PLAN-BALANCE.md rule 4: a run never stalls, even when every idle Mac
+// is critical). none when no Mac has a free place, or when one runs a job: its end makes the hub look again.
+pub fn balance_choose(macs []BalanceMac, need_mb int, priority []string, hub string, now f64) ?string {
+	if name := balance_pick(macs, need_mb, priority, hub, now) {
+		return name
+	}
+	if macs.any(it.running > 0) {
+		return none
+	}
+	mut best := -1
+	mut best_rank := 0
+	for i, m in macs {
+		if m.free_places <= 0 {
+			continue
+		}
+		r := balance_rank(m.name, priority, hub)
+		if best < 0 || r < best_rank {
+			best = i
+			best_rank = r
+		}
+	}
+	if best < 0 {
+		return none
+	}
+	return macs[best].name
+}
+
+// balance_ahead returns the Mac, first by rank, whose place that runs a job may hold the waiting job behind it, so it
+// starts the moment the running one ends (SPOKD.md "No dead time"). Only when no free place may take it (the caller asks
+// balance_choose first); the held job replaces the running one, so only heat and critical pressure hold it back.
+pub fn balance_ahead(macs []BalanceMac, priority []string, hub string) ?string {
+	mut best := -1
+	mut best_rank := 0
+	for i, m in macs {
+		if m.ahead_places <= 0 || balance_hot(m.metrics) != ''
+			|| m.metrics.pressure >= balance_pressure_critical {
+			continue
+		}
+		r := balance_rank(m.name, priority, hub)
+		if best < 0 || r < best_rank {
+			best = i
+			best_rank = r
+		}
+	}
+	if best < 0 {
+		return none
+	}
+	return macs[best].name
 }
 
 // balance_pick returns the name of the first Mac, by balance_rank (ties keep the order of `macs`), that is not

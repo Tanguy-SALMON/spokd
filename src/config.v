@@ -35,6 +35,8 @@ pub:
 	kinds        map[string]Kind
 	serve        Kind        // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
 	candles_copy CandlesCopy // a copy of Candlesourcd on some spokes (copy.v); root empty = none
+	priority     []string    // who gets a waiting job first, by Mac name (balance.v); empty = the spokes, then the hub
+	cleanup      string      // run on a spoke after each job, in the background (cleanup.v); '' = none. Never on the hub
 }
 
 // CandlesCopy: the optional top-level "candles_copy" (PLAN-CANDLES.md, T3). The hub runs `build` (in the root of the app) once a day
@@ -61,7 +63,7 @@ const config_default_pages_port = 18103 // on the hub: the relay of page request
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
 
 const config_top_fields = ['hub_port', 'find_port', 'candles_port', 'candles_to', 'pages_port',
-	'pages_to', 'places', 'kinds', 'serve', 'candles_copy']! // the only fields of the file
+	'pages_to', 'places', 'kinds', 'serve', 'candles_copy', 'priority', 'cleanup']! // the only fields of the file
 const config_copy_fields = ['build', 'root', 'macs', 'port', 'settle_s', 'at', 'mode', 'max_body_mb']! // the only fields of "candles_copy"
 const config_copy_required = ['build', 'root', 'macs']! // they have no default
 const config_copy_default_port = 18124 // on a spoke: the Candlesourcd copy
@@ -112,6 +114,10 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 	if sv := m['serve'] {
 		serve = config_serve(config_object(sv, 'serve')!)!
 	}
+	mut priority := []string{}
+	if pv := m['priority'] {
+		priority = config_strings(pv, 'priority')!
+	}
 	candles_port := config_port(m, 'candles_port', config_default_candles_port)!
 	pages_to := config_str(m, 'pages_to', config_default_pages_to)!
 	mut cc := CandlesCopy{}
@@ -131,6 +137,8 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 		kinds:        kinds
 		serve:        serve
 		candles_copy: cc
+		priority:     priority
+		cleanup:      config_str(m, 'cleanup', '')!
 	}
 }
 

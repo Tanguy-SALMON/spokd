@@ -43,8 +43,9 @@ mut:
 	dup     bool    // send the first job twice
 	bad     bool    // send an unknown event after the first job
 	stop    bool
-	slow_ms int      // pause after each piece of a result: a slow line
-	events  []string // `started`, `failed` and `done` with the job id, in order
+	slow_ms int            // pause after each piece of a result: a slow line
+	events  []string       // `started`, `failed` and `done` with the job id, in order
+	peaks   map[string]int // id -> peak_mb of its `done`
 	links   []&Link
 	threads []thread
 }
@@ -205,6 +206,9 @@ fn (mut h FakeHub) on(mut l Link, m Msg, mut pending map[string]FileRef, mut job
 		}
 		'done' {
 			d := json2.decode[PlaceDone](m.body) or { return }
+			h.mu.lock()
+			h.peaks[m.job] = d.peak_mb
+			h.mu.unlock()
 			for r in d.results {
 				if r.sha == '' {
 					continue
@@ -398,7 +402,7 @@ fn test_place_a_failing_job_gives_its_last_line_and_code() {
 	})
 	r.start(1)
 	assert fh_wait(5, fn [r] () bool {
-		return r.hub.why_failed('F') != none
+		return (r.hub.why_failed('F') or { '' }) != ''
 	})
 	why := r.hub.why_failed('F') or { '' }
 	println('failed job says: ${why}')
@@ -878,4 +882,85 @@ fn (mut h FakeHub) all_events() []string {
 		h.mu.unlock()
 	}
 	return h.events.clone()
+}
+
+// test_place_measures_the_peak_memory_of_a_job checks W3 of PLAN-BALANCE.md: sample_memory (called once a second with
+// `alive`) measures the whole process group of a running job, jobs() gives its memory now, and `done` carries the
+// peak. A job that ends before any sample sends 0 (never measured).
+fn test_place_measures_the_peak_memory_of_a_job() {
+	mut r := rig_new('peak')!
+	// a child of the shell holds 64 MB for 2 s: the group, not only the shell, must be measured
+	r.hub.add(FhJob{
+		id:  'P'
+		run: 'perl -e \'my \$x = "x" x (64*1024*1024); sleep 2\'; true'
+	})
+	r.hub.add(FhJob{
+		id:  'Q'
+		run: 'true'
+	})
+	r.start(1)
+	mut seen := 0
+	for _ in 0 .. 60 {
+		r.p.sample_memory()
+		for j in r.p.jobs() {
+			if j.id == 'P' && j.mb > seen {
+				seen = j.mb
+			}
+		}
+		if r.hub.is_ok('P') {
+			break
+		}
+		time.sleep(100 * time.millisecond)
+	}
+	assert fh_wait(5, fn [r] () bool {
+		return r.hub.is_ok('P') && r.hub.is_ok('Q')
+	})
+	mut h := r.hub
+	h.mu.lock()
+	peak := h.peaks['P']
+	q := h.peaks['Q']
+	h.mu.unlock()
+	println('peak of P: ${peak} MB (seen in alive ${seen} MB)')
+	assert seen >= 48, 'jobs() saw ${seen} MB'
+	assert peak >= seen && peak < 1024, 'peak ${peak} MB'
+	assert q == 0
+	r.finish()
+}
+
+// place_pid_of reads the pid a job wrote in the root of the rig; 0 when the file is not there.
+fn place_pid_of(r &PlaceRig, name string) int {
+	return (os.read_file(os.join_path(r.p.root, name)) or { '' }).trim_space().int()
+}
+
+// test_place_nothing_of_a_job_lingers_after_it_ends checks W4 of PLAN-BALANCE.md: when a job ends, done or failed, a
+// child it left in its process group is stopped before the hub hears of the end; one that ignores TERM is killed after
+// 2 s. Without end_group the three children would sleep on for 30 s.
+fn test_place_nothing_of_a_job_lingers_after_it_ends() {
+	mut r := rig_new('linger')!
+	r.hub.add(FhJob{
+		id:  'D'
+		run: 'sleep 30 & echo \$! > D.pid; true'
+	})
+	r.hub.add(FhJob{
+		id:  'F'
+		run: 'sleep 30 & echo \$! > F.pid; exit 3'
+	})
+	r.hub.add(FhJob{
+		id:  'T'
+		run: 'sh -c \'trap "" TERM; while :; do sleep 0.05; done\' & echo \$! > T.pid; true'
+	})
+	r.start(1)
+	assert fh_wait(10, fn [r] () bool {
+		return r.hub.is_ok('D') && r.hub.why_failed('F') != none && r.hub.is_ok('T')
+	}), 'events: ${r.hub.all_events()}'
+	for name in ['D.pid', 'F.pid', 'T.pid'] {
+		pid := place_pid_of(r, name)
+		assert pid > 0, name
+		// the end is sent once the group is empty; launchd may take a moment to reap the orphan
+		assert fh_wait(1, fn [pid] () bool {
+			return C.kill(pid, 0) != 0
+		}), '${name}: ${pid} still lives after its job ended'
+	}
+	assert r.p.place_errors().len == 0, r.p.place_errors().str()
+	r.finish()
 }

@@ -211,3 +211,104 @@ fn test_old_spoke_zero_metrics() {
 	assert balance_hold(old, 2600, bt_now) == ''
 	assert balance_hold(BalanceMac{ ...old, running: 0 }, 0, bt_now) == ''
 }
+
+// test_last_given_zero_is_never checks that last_given 0 means "never given": a monotonic clock may read under 5 s
+// just after the Mac starts, and that must not hold a busy Mac.
+fn test_last_given_zero_is_never() {
+	m := bt_busy('m1', bt_metrics())
+	assert balance_hold(m, 500, 1.0) == ''
+	assert balance_hold(m, 500, 0.0) == ''
+	r := balance_hold(BalanceMac{ ...m, last_given: 0.5 }, 500, 1.0)
+	assert r.starts_with('job given'), r
+}
+
+// test_settle_comes_from_the_mac checks that the 5 s of rule 3 is the default and that the hub may pass its own.
+fn test_settle_comes_from_the_mac() {
+	m := BalanceMac{
+		...bt_busy('m1', bt_metrics())
+		last_given: bt_now - 1
+	}
+	assert m.settle_s == 5.0
+	assert balance_hold(m, 500, bt_now) != ''
+	assert balance_hold(BalanceMac{ ...m, settle_s: 0.5 }, 500, bt_now) == ''
+}
+
+// test_still_never_negative checks what a running job has yet to grow to: never below 0, even above its expected peak.
+fn test_still_never_negative() {
+	assert balance_still(1024, 0) == 1024
+	assert balance_still(1024, 1000) == 24
+	assert balance_still(1024, 1024) == 0
+	assert balance_still(1024, 5000) == 0
+}
+
+// test_choose_stall_rule checks rule 4 as a whole: when no Mac runs anything, the first Mac by rank with a free place
+// gets the job even when every one is held (critical); when one runs a job, none (its end makes the hub look again).
+fn test_choose_stall_rule() {
+	crit := MacMetrics{
+		...bt_metrics()
+		pressure: 4
+		thermal:  3
+	}
+	idle := [
+		BalanceMac{
+			name:        'hub'
+			metrics:     crit
+			free_places: 2
+		},
+		BalanceMac{
+			name:        'm1'
+			metrics:     crit
+			free_places: 1
+		},
+		BalanceMac{
+			name:    'Tanguys-Macbook'
+			metrics: crit
+		},
+	]
+	assert balance_pick(idle, 500, bt_priority, bt_hub, bt_now) == none
+	assert balance_choose(idle, 500, bt_priority, bt_hub, bt_now) or { '' } == 'm1'
+	mut busy := idle.clone()
+	busy[2] = BalanceMac{
+		...busy[2]
+		running: 1
+	}
+	if got := balance_choose(busy, 500, bt_priority, bt_hub, bt_now) {
+		assert false, 'gave to ${got} while a Mac runs a job'
+	}
+	// not held: balance_choose is balance_pick
+	assert balance_choose([bt_busy('hub', bt_metrics()), bt_busy('m1', bt_metrics())], 500,
+		bt_priority, bt_hub, bt_now) or { '' } == 'm1'
+	if _ := balance_choose([]BalanceMac{}, 500, bt_priority, bt_hub, bt_now) {
+		assert false, 'expected none for an empty list'
+	}
+}
+
+// test_ahead_by_rank_not_hot checks who holds a job behind a running one: first by rank, never a hot Mac or one at
+// critical pressure, never a Mac without such a place; memory and the 5 s rule do not count (it replaces a running job).
+fn test_ahead_by_rank_not_hot() {
+	ahead := fn (name string, mm MacMetrics) BalanceMac {
+		return BalanceMac{
+			name:         name
+			metrics:      mm
+			ahead_places: 1
+			running:      1
+			last_given:   bt_now
+			pending_mb:   99999
+		}
+	}
+	macs := [ahead('hub', bt_metrics()), ahead('m1', bt_metrics()),
+		ahead('Tanguys-Macbook', bt_metrics())]
+	assert balance_ahead(macs, bt_priority, bt_hub) or { '' } == 'Tanguys-Macbook'
+	hot := [ahead('hub', bt_metrics()), ahead('m1', bt_metrics()),
+		ahead('Tanguys-Macbook', MacMetrics{ ...bt_metrics(), thermal: 2 })]
+	assert balance_ahead(hot, bt_priority, bt_hub) or { '' } == 'm1'
+	crit := [ahead('hub', bt_metrics()), ahead('m1', MacMetrics{ ...bt_metrics(), pressure: 4 })]
+	assert balance_ahead(crit, bt_priority, bt_hub) or { '' } == 'hub'
+	none_ahead := [BalanceMac{
+		...ahead('m1', bt_metrics())
+		ahead_places: 0
+	}]
+	if got := balance_ahead(none_ahead, bt_priority, bt_hub) {
+		assert false, 'gave to ${got} without a place'
+	}
+}

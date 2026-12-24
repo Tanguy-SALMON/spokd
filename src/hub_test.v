@@ -65,6 +65,11 @@ fn ht_kind(dir string) Kind {
 
 // ht_rig makes the folder and starts a hub with `places` places of its own and the kinds given (none = `jobs`).
 fn ht_rig(name string, places int, kinds map[string]Kind) !HtRig {
+	return ht_rig_order(name, places, kinds, []string{})
+}
+
+// ht_rig_order is ht_rig with the `priority` of the configuration (balance.v).
+fn ht_rig_order(name string, places int, kinds map[string]Kind, priority []string) !HtRig {
 	dir := os.real_path(os.temp_dir()) + '/spokd-hub-${name}-${os.getpid()}'
 	os.rmdir_all(dir) or {}
 	os.mkdir_all(dir + '/app/bin')!
@@ -75,17 +80,18 @@ fn ht_rig(name string, places int, kinds map[string]Kind) !HtRig {
 		fds:     ht_fds()
 		threads: ht_threads()
 		cfg:     Config{
-			root:   dir + '/app'
-			places: {
+			root:     dir + '/app'
+			places:   {
 				'hub': places
 			}
-			kinds:  if kinds.len > 0 {
+			kinds:    if kinds.len > 0 {
 				kinds
 			} else {
 				{
 					'jobs': ht_kind(dir)
 				}
 			}
+			priority: priority
 		}
 	}
 	os.setenv('HOME', dir, true)
@@ -196,7 +202,8 @@ fn (mut r HtRig) places_ready(n int) bool {
 	})
 }
 
-// ht_watch measures, until stop, the longest time a place that runs nothing had to wait while a job it may take waited.
+// ht_watch measures, until stop, the longest time a place that runs nothing had to wait while a job waited that balance.v
+// gives it (may_give: its Mac is the one chosen). A place held back by a rule of balance.v (the 5 s rule) is not counted.
 fn ht_watch(mut h Hub, stop chan bool) f64 {
 	mut since := map[int]f64{}
 	mut worst := 0.0
@@ -204,7 +211,7 @@ fn ht_watch(mut h Hub, stop chan bool) f64 {
 		now := place_now()
 		h.mu.lock()
 		for s in h.places {
-			if s.ready && !s.closed && !s.busy() && !h.memo.paused && h.waits(s.own) {
+			if s.ready && !s.closed && !s.busy() && !h.memo.paused && h.waits(s.own) && h.may_give(s) {
 				from := since[s.id] or { now }
 				since[s.id] = from
 				worst = f64_max(worst, now - from)
@@ -711,6 +718,10 @@ fn test_hub_a_held_job_moves_to_a_place_that_is_free() {
 			'jobs': kind
 		})!
 		assert r.places_ready(if spoke_places == 1 { 1 } else { 2 })
+		// this test is about taking back, not about balance.v: no 5 s rule, and jobs measured small, so the memory of this Mac
+		// never holds a place back
+		r.settle(0)
+		r.peaks(['long1', 'long2', 'x1', 'x2'], 1)
 		// one place runs long1 and holds the next one
 		r.hub.add('jobs', if spoke_places == 1 {
 			['long1', 'x1']
@@ -755,31 +766,6 @@ fn (r &HtRig) ht_shares() (int, int) {
 	tally := r.lines('tally')
 	hub := tally.filter(it.fields()[1].starts_with(r.dir + '/app')).len
 	return hub, tally.len - hub
-}
-
-fn test_hub_a_free_place_of_a_spoke_goes_before_the_hub() {
-	// 2 places on the hub, 2 on a spoke. 2 jobs: both on the spoke; 6 jobs: the spoke cannot take them all, the hub helps.
-	mut r := ht_rig('spokefirst', 2, {})!
-	r.spoke('a', 2)
-	assert r.places_ready(4)
-	r.hub.add('jobs', ['j1', 'j2'])!
-	assert r.until(10, 2, 0)
-	hub2, spoke2 := r.ht_shares()
-	assert hub2 == 0 && spoke2 == 2, 'small run: hub ${hub2}, spoke ${spoke2}'
-	assert r.places_ready(4)
-	r.hub.add('jobs', ['k1', 'k2', 'k3', 'k4', 'k5', 'k6'])!
-	assert r.until(10, 6, 0) // the counts of the view are those of the last run
-	hub8, spoke8 := r.ht_shares()
-	assert hub8 > 0 && spoke8 >= 4, 'larger run: hub ${hub8}, spoke ${spoke8}'
-	r.finish()
-	// no spoke: the hub takes everything
-	mut alone := ht_rig('hubalone', 2, {})!
-	assert alone.places_ready(2)
-	alone.hub.add('jobs', ['j1', 'j2'])!
-	assert alone.until(10, 2, 0)
-	hub, spoke := alone.ht_shares()
-	assert hub == 2 && spoke == 0
-	alone.finish()
 }
 
 fn test_hub_a_silent_mac_is_lost_after_10_s() {
@@ -943,7 +929,7 @@ fn test_hub_candles_pages_and_beacon() {
 		return h.used.len == 4
 	})
 	assert h.view().macs.map(it.places) == [1, 2], 'the hub, and a with its entry'
-	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3, true, 0, '', 0}, 'asked for on the spoke'
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3, true, 0, '', 0, ''}, 'asked for on the spoke'
 	assert h.spoke_cfg(PlaceHello{ name: 'b', cores: 8 }, false).places == 8, 'no entry: its cores'
 	assert ht_ask(port, 'NVDA')! == 'candles NVDA'
 	assert ht_ask(r.cfg.pages_port, 'board')! == 'page board'
@@ -951,5 +937,327 @@ fn test_hub_candles_pages_and_beacon() {
 	ew.wait()
 	candles.close()!
 	web.close()!
+	r.finish()
+}
+
+// ---- balance.v through the hub: priority, every hold reason, the stall rule, the peak memory of a job ----
+
+// settle sets the 5 s rule of balance.v of the hub (seconds).
+fn (mut r HtRig) settle(s f64) {
+	mut h := r.hub
+	h.mu.lock()
+	h.settle_s = s
+	h.mu.unlock()
+}
+
+// peaks sets the peak memory of jobs, as if measured on an earlier run.
+fn (mut r HtRig) peaks(ids []string, mb int) {
+	mut h := r.hub
+	h.mu.lock()
+	for id in ids {
+		h.jobs.note_peak(id, mb)
+	}
+	h.mu.unlock()
+}
+
+// HtFake is a Mac of a test made of raw Links: its live connection and its places, which do what the test says.
+struct HtFake {
+	name string
+mut:
+	live   &Link = unsafe { nil }
+	places []&Link
+}
+
+// fake connects a Mac `name` with n places, each ready.
+fn (mut r HtRig) fake(name string, n int) !HtFake {
+	mut f := HtFake{
+		name: name
+		live: r.link('live', name)!
+	}
+	for _ in 0 .. n {
+		r.fake_place(mut f)!
+	}
+	return f
+}
+
+// fake_place adds one ready place to f.
+fn (mut r HtRig) fake_place(mut f HtFake) ! {
+	mut p := r.link('place', f.name)!
+	p.emit(Msg{ ev: 'ready' })!
+	f.places << p
+}
+
+// close ends every connection of f.
+fn (mut f HtFake) close() {
+	f.live.close()
+	for mut p in f.places {
+		p.close()
+	}
+}
+
+// ht_ok is a healthy 16 GB Mac with a fan: nothing holds it back.
+fn ht_ok() MacMetrics {
+	return MacMetrics{
+		cores:        8
+		load:         1.0
+		mem_free_mb:  8000
+		mem_total_mb: 16384
+		pressure:     1
+		thermal:      0
+		fan:          true
+	}
+}
+
+// say sends `alive` with these metrics and running jobs, as a spoke does, and waits until the hub has it.
+fn (mut r HtRig) say(mut f HtFake, mm MacMetrics, jobs []PlaceJob) ! {
+	body := json2.encode(SpokeAlive{
+		load:        mm.load
+		mem_free_mb: mm.mem_free_mb
+		jobs:        jobs
+		metrics:     mm
+	})
+	r.say_raw(mut f, body)!
+}
+
+// say_raw sends `alive` with this body and waits until the hub has it.
+fn (mut r HtRig) say_raw(mut f HtFake, body string) ! {
+	f.live.emit(Msg{ ev: 'alive', body: body })!
+	want := json2.encode(json2.decode[SpokeAlive](body)!)
+	mut h := r.hub
+	name := f.name
+	assert ht_wait(2, fn [mut h, name, want] () bool {
+		h.mu.lock()
+		defer {
+			h.mu.unlock()
+		}
+		m := h.macs[name] or { return false }
+		return json2.encode(m.last) == want
+	}), 'the hub did not get the alive of ${name}'
+}
+
+// holder is the Mac holding the job `id` (held or running), '' when none.
+fn (mut r HtRig) holder(id string) string {
+	mut h := r.hub
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	i := h.jobs.jobs_index(id)
+	return if i >= 0 { h.jobs.all[i].mac } else { '' }
+}
+
+// held_of is the reason `spokd status` gives for the Mac `name`.
+fn (mut r HtRig) held_of(name string) string {
+	for m in r.hub.view().macs {
+		if m.name == name {
+			return m.held
+		}
+	}
+	return '?'
+}
+
+// fake_done: the fake place p starts the job of m, then ends it well with that peak memory; it waits until it is done.
+fn (mut r HtRig) fake_done(mut p Link, m Msg, peak_mb int) ! {
+	p.emit(Msg{ ev: 'started', job: m.job, att: m.att })!
+	p.emit(Msg{ ev: 'ready' })!
+	p.emit(Msg{
+		ev:   'done'
+		job:  m.job
+		att:  m.att
+		body: json2.encode(PlaceDone{ seconds: 1, peak_mb: peak_mb })
+	})!
+	mut h := r.hub
+	id := m.job
+	assert ht_wait(2, fn [mut h, id] () bool {
+		h.mu.lock()
+		defer {
+			h.mu.unlock()
+		}
+		i := h.jobs.jobs_index(id)
+		return i >= 0 && h.jobs.all[i].state == .done
+	}), '${id} not done'
+}
+
+fn test_hub_order_m2_then_m1_then_hub() {
+	// PLAN-BALANCE.md: priority M2, m1, hub. One place each; each job goes to the first Mac by priority that has room.
+	for priority in [['Tanguys-Macbook', 'm1', 'hub'], ['m1']] {
+		mut r := ht_rig_order('order${priority.len}', 1, {}, priority)!
+		mut m2 := r.fake('Tanguys-Macbook', 1)!
+		mut m1 := r.fake('m1', 1)!
+		assert r.places_ready(3)
+		r.say(mut m2, ht_ok(), [])!
+		r.say(mut m1, ht_ok(), [])!
+		// listed first; with ['m1'] the unlisted M2 comes after m1, and the hub last because it is not listed
+		want := if priority.len == 3 {
+			['Tanguys-Macbook', 'm1', 'hub']
+		} else {
+			['m1', 'Tanguys-Macbook', 'hub']
+		}
+		for i, mac in want {
+			id := 'o${i}'
+			r.hub.add('jobs', [id])!
+			assert ht_wait(2, fn [mut r, id, mac] () bool {
+				return if mac == 'hub' {
+					r.lines('tally').any(it.starts_with('${id} '))
+				} else {
+					r.holder(id) == mac
+				}
+			}), '${id}: expected on ${mac}, held by "${r.holder(id)}" (priority ${priority})'
+		}
+		// the fakes never started theirs: they are held, not run; the hub ran its own
+		assert r.lines('tally').map(it.fields()[0]) == ['o2']
+		m2.close()
+		m1.close()
+		r.finish()
+	}
+}
+
+fn test_hub_each_hold_reason_and_the_peak_memory() {
+	// one Mac, m1, with 2 places; the hub has none, so a job held back by a rule waits instead of going elsewhere
+	mut r := ht_rig('holds', 0, {})!
+	r.settle(0)
+	mut m1 := r.fake('m1', 1)!
+	assert r.places_ready(1)
+	r.say(mut m1, ht_ok(), [])!
+	// run1 runs on the first place, which asks for no next job: the second place is the only free one
+	r.hub.add('jobs', ['run1'])!
+	mut p0 := m1.places[0]
+	run1 := ht_next(mut p0, 2)!
+	assert run1.job == 'run1'
+	p0.emit(Msg{ ev: 'started', job: run1.job, att: run1.att })!
+	running := [PlaceJob{
+		id: 'run1'
+		mb: 0
+	}]
+	r.fake_place(mut m1)!
+	mut p1 := m1.places[1]
+	assert r.places_ready(1)
+	cases := {
+		'hot (thermal 1, no fan)':                                   MacMetrics{
+			...ht_ok()
+			thermal: 1
+			fan:     false
+		}
+		'hot (thermal 2)':                                           MacMetrics{
+			...ht_ok()
+			thermal: 2
+		}
+		'memory pressure critical':                                  MacMetrics{
+			...ht_ok()
+			pressure: 4
+		}
+		// 1500 free, less 1024 that run1 (never measured = 1 GB) has yet to grow to, is under the 1024 of a new job
+		'memory: 476 MB free after running jobs, job needs 1024 MB': MacMetrics{
+			...ht_ok()
+			mem_free_mb: 1500
+		}
+	}
+	mut i := 0
+	for why, mm in cases {
+		r.say(mut m1, mm, running)!
+		id := 'h${i}'
+		i++
+		r.hub.add('jobs', [id])!
+		assert ht_wait(2, fn [mut r, why] () bool {
+			return r.held_of('m1') == why
+		}), 'expected "${why}", status says "${r.held_of('m1')}"'
+		time.sleep(300 * time.millisecond)
+		assert r.holder(id) == '', '${id} was given while m1 is held: ${why}'
+		if mm.thermal > 0 {
+			assert view_text(r.hub.view(), 200).contains('held: ${why}')
+		}
+		// the hold ends with the next `alive`: the free place gets the job, without any other event
+		r.say(mut m1, ht_ok(), running)!
+		m := ht_next(mut p1, 3)!
+		assert m.job == id
+		r.fake_done(mut p1, m, if id == 'h3' { 3000 } else { 0 })!
+	}
+	// the peak of h3 (3000 MB) is kept beside its usual time, saved, and is its need now: 3500 free less 1024 for run1
+	mut h := r.hub
+	h.mu.lock()
+	assert h.jobs.peak['h3'] == 3000 && h.jobs.peak['h0'] == 0 // 0 = not measured: not stored
+	h.dirty = true
+	h.mu.unlock()
+	h.save()
+	saved := jobs_load(r.dir + '/state/jobs.json')!
+	assert saved.peak['h3'] == 3000 && saved.usual['h3'] == 1
+	low := MacMetrics{
+		...ht_ok()
+		mem_free_mb: 3500
+	}
+	r.say(mut m1, low, running)!
+	r.hub.add('jobs', ['h3'])!
+	assert ht_wait(2, fn [mut r] () bool {
+		return r.held_of('m1') == 'memory: 2476 MB free after running jobs, job needs 3000 MB'
+	}), r.held_of('m1')
+	// run1 now holds 1000 MB of its 1024: only 24 MB still to come, so 3476 MB are free for h3
+	r.say(mut m1, low, [PlaceJob{ id: 'run1', mb: 1000 }])!
+	m := ht_next(mut p1, 3)!
+	assert m.job == 'h3'
+	r.fake_done(mut p1, m, 2900)!
+	// the 5 s rule (shortened to 1.5 s): a job given just now holds the next one on a Mac that runs a job
+	r.settle(1.5)
+	r.say(mut m1, ht_ok(), running)!
+	r.hub.add('jobs', ['g1'])!
+	// h3 was given less than 1.5 s ago: g1 waits for the rule to end, then the beat wakes the free place
+	g1 := ht_next(mut p1, 3)!
+	assert g1.job == 'g1'
+	r.fake_done(mut p1, g1, 0)!
+	r.hub.add('jobs', ['g2'])!
+	assert ht_wait(1, fn [mut r] () bool {
+		return r.held_of('m1').starts_with('job given ')
+	}), r.held_of('m1')
+	g2 := ht_next(mut p1, 3)!
+	assert g2.job == 'g2'
+	r.fake_done(mut p1, g2, 0)!
+	r.settle(0)
+	// a spoke of an older version: `alive` without metrics holds nothing back, even with little free memory
+	r.say_raw(mut m1, '{"load":1,"mem_free_mb":10,"jobs":[{"id":"run1","seconds":1,"line":""}],"gap_s":0}')!
+	r.hub.add('jobs', ['old1'])!
+	old1 := ht_next(mut p1, 2)!
+	assert old1.job == 'old1'
+	r.fake_done(mut p1, old1, 0)!
+	// nothing runs anywhere: m1, idle and at critical pressure, still gets the job (a run never stalls)
+	p0.emit(Msg{ ev: 'ready' })!
+	p0.emit(Msg{ ev: 'done', job: run1.job, att: run1.att, body: json2.encode(PlaceDone{ seconds: 9 }) })!
+	assert ht_wait(2, fn [mut r] () bool {
+		return r.hub.view().left == 0
+	})
+	r.say(mut m1, MacMetrics{ ...ht_ok(), pressure: 4, thermal: 3 }, [])!
+	r.hub.add('jobs', ['s1'])!
+	assert ht_wait(3, fn [mut r] () bool {
+		return r.holder('s1') == 'm1'
+	}), 's1 stalled'
+	m1.close()
+	r.finish()
+}
+
+// test_hub_the_cleanup_runs_on_a_spoke_after_its_jobs_never_on_the_hub checks W6 of PLAN-BALANCE.md through the real hub and
+// spoke: the "cleanup" of the configuration reaches the spoke in `config`, runs there after its jobs (at most one per job,
+// one at a time), with its output in ~/.spokd/logs/<name>/cleanup.log; the hub, which runs jobs too, never runs it.
+fn test_hub_the_cleanup_runs_on_a_spoke_after_its_jobs_never_on_the_hub() {
+	mut r := ht_rig_order('cleanup', 1, {}, ['a'])!
+	r.hub.close() // the cleanup is part of the configuration: start again with it
+	r.cfg = Config{
+		...r.cfg
+		cleanup: 'echo cleaned by \$PPID; sleep 0.2'
+	}
+	r.start()!
+	r.settle(0)
+	assert r.hub.spoke_cfg(PlaceHello{ name: 'hub', cores: 2 }, true).cleanup == '', 'the hub is told none'
+	r.spoke('a', 1)
+	assert r.places_ready(2)
+	ids := ['c1', 'c2', 'c3', 'c4', 'c5', 'c6']
+	r.hub.add('jobs', ids)!
+	assert r.until(30, ids.len, 0)
+	on_a := r.lines('tally').filter(it.fields()[1].starts_with('${r.dir}/a')).len
+	log := '${r.dir}/.spokd/logs/a/cleanup.log'
+	assert on_a > 0, 'the spoke ran no job'
+	assert ht_wait(3, fn [log] () bool {
+		return (os.read_file(log) or { '' }).contains('cleaned by')
+	}), 'no cleanup on the spoke'
+	n := (os.read_file(log) or { '' }).split_into_lines().filter(it.starts_with('cleaned by')).len
+	assert n >= 1 && n <= on_a, '${n} cleanups for ${on_a} jobs on a'
+	assert !os.exists('${r.dir}/.spokd/logs/hub/cleanup.log'), 'the hub ran the cleanup'
 	r.finish()
 }

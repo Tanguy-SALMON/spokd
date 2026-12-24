@@ -6,8 +6,10 @@
 // The hub is also a spoke, named `hub`, in this same program. It connects to the private port with a key made at each
 // start: nobody else can be `hub`, so a Mac of the network that takes that name is refused.
 // One mutex, `mu`, guards the list and all the records; it is never held during a network, disk or program wait.
-// Who gets a job: every ready place is woken when there may be one. A place that already runs a job leaves it to a place
-// that runs none. When nothing waits, a job held behind a running one is taken back for a place that runs none.
+// Who gets a job: every ready place is woken when there may be one (and once a second while one waits). balance.v chooses
+// (PLAN-BALANCE.md): a free place of the first Mac in `priority` that may take one, by its metrics of `alive` and the peak
+// memory the job needed last time; a place that already runs a job holds the next one only when no free place may take
+// it. When nothing waits, a job held behind a running one is taken back for a free place whose Mac may take one.
 // Files of `state`: jobs.json (the list and the durations), memo.json (stopped or not, the `after` still to run), logs/, tmp/.
 // The program every spoke keeps running for the pages (`serve` of the configuration, its `serve` connections): serve.v.
 // A new Mac gets the key with the 6-digit code of `spokd code` (the `code` command of a `user` Link), on the network port: pair.v.
@@ -69,6 +71,7 @@ mut:
 	after   string
 	needs   []FileRef
 	seconds f64
+	peak_mb int                // the peak memory of its program, from `done` (0 = not measured)
 	refs    []FileRef          // the files of the results on the spoke
 	missing []FileRef          // the ones that differ here
 	open    map[string]FileRef // the ones still to receive, by path
@@ -98,9 +101,10 @@ struct HubMac {
 	cores  int
 	places int
 mut:
-	link &Link = unsafe { nil }
-	away string // since when, '' = connected
-	last SpokeAlive
+	link  &Link = unsafe { nil }
+	away  string // since when, '' = connected
+	last  SpokeAlive
+	given f64 // place_now() when a free place of it last got a job, 0 = never (balance.v rule 3: 5 s)
 }
 
 // HubAfter is a command to run once results are installed.
@@ -149,35 +153,38 @@ pub struct Hub {
 	afterq &sync.Semaphore = sync.new_semaphore() // one post per `after` to run, one by close
 	conns  &sync.WaitGroup = sync.new_waitgroup()
 mut:
-	port     int // the real one, when cfg.hub_port is 0
-	ps       []string         = ['/bin/ps', '-axo', 'command='] // lists the programs of this Mac; replaced in the tests
-	pages    &Pages           = &Pages{}
-	pages_ln &net.TcpListener = unsafe { nil }
-	pair     &Pairing         = &Pairing{} // the code of `spokd code` (pair.v), guarded by its own mutex
-	threads  []thread
-	own_stop chan bool   = chan bool{cap: 1}
-	air_stop chan bool   = chan bool{cap: 1}
-	mu       &sync.Mutex = sync.new_mutex()
-	closing  bool
-	dirty    bool // something to save
-	busy     bool // a run_kind is being prepared
-	jobs     Jobs
-	memo     HubMemo
-	macs     map[string]&HubMac
-	places   []&HubPlace
-	links    map[int]&Link // every connection being served
-	used     []&Link       // `page` connections: their life is in relay.v, kept here to close them
-	next_id  int
-	progs    []&Proc
-	dirs     map[string]string   // results folder, by kind|id
-	needs    map[string]HubNeeds // by the paths asked
-	bad      map[string]string   // `after` that failed: id -> reason
-	said     string
-	buildmu  &sync.Mutex = sync.new_mutex() // one build at a time: a kind and `serve` may build the same program
-	serves   map[string]&Link // the `serve` connection of each Mac (serve.v)
-	serve_at string           // the last body of `serve` sent, '' = none yet
-	serve_fs []FileRef        // its files: the only ones a `want` of a `serve` connection gets
-	copies   HubCopy          // the copy of Candlesourcd sent to some spokes (copy.v)
+	port       int // the real one, when cfg.hub_port is 0
+	ps         []string         = ['/bin/ps', '-axo', 'command='] // lists the programs of this Mac; replaced in the tests
+	settle_s   f64              = balance_settle_s                // balance.v rule 3 (5 s); shortened in the tests
+	pages      &Pages           = &Pages{}
+	pages_ln   &net.TcpListener = unsafe { nil }
+	pair       &Pairing         = &Pairing{} // the code of `spokd code` (pair.v), guarded by its own mutex
+	threads    []thread
+	own_stop   chan bool   = chan bool{cap: 1}
+	air_stop   chan bool   = chan bool{cap: 1}
+	mu         &sync.Mutex = sync.new_mutex()
+	closing    bool
+	dirty      bool // something to save
+	busy       bool // a run_kind is being prepared
+	jobs       Jobs
+	memo       HubMemo
+	macs       map[string]&HubMac
+	places     []&HubPlace
+	links      map[int]&Link // every connection being served
+	used       []&Link       // `page` connections: their life is in relay.v, kept here to close them
+	next_id    int
+	progs      []&Proc
+	dirs       map[string]string   // results folder, by kind|id
+	needs      map[string]HubNeeds // by the paths asked
+	bad        map[string]string   // `after` that failed: id -> reason
+	said       string
+	buildmu    &sync.Mutex = sync.new_mutex() // one build at a time: a kind and `serve` may build the same program
+	serves     map[string]&Link // the `serve` connection of each Mac (serve.v)
+	serve_at   string           // the last body of `serve` sent, '' = none yet
+	serve_fs   []FileRef        // its files: the only ones a `want` of a `serve` connection gets
+	was_active bool             // jobs were waiting or running at the last beat (note_run_end)
+	runs_ended int              // runs that ended since the start: in `serve`, so each end restarts the program of the spokes once
+	copies     HubCopy          // the copy of Candlesourcd sent to some spokes (copy.v)
 }
 
 // hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
@@ -331,6 +338,7 @@ fn (mut h Hub) save() {
 	list := Jobs{
 		all:   h.jobs.all.clone()
 		usual: h.jobs.usual.clone()
+		peak:  h.jobs.peak.clone()
 	}
 	mut memo := h.memo
 	memo.afters = h.memo.afters.clone()
@@ -354,12 +362,29 @@ fn hub_write(memo HubMemo, list Jobs, state string) ! {
 // beat runs once a second until close.
 fn (mut h Hub) beat() {
 	for !h.tick.timed_wait(hub_beat_s * i64(time.second)) {
+		h.wake_waiting()
 		h.forget_asks()
 		h.look_release()
+		h.note_run_end()
 		h.serve_look()
 		h.copy_tick()
 		h.save()
 	}
+}
+
+// note_run_end counts the end of a run: at the last beat a job was waiting, held or running, and now none is (all done or
+// failed). serve_look puts the count in `serve`, so the program of every spoke is restarted once and its loaded candles
+// leave memory (PLAN-BALANCE.md "Nothing left after a job"). A stop is no end: its jobs wait for the next run.
+fn (mut h Hub) note_run_end() {
+	h.mu.lock()
+	defer {
+		h.mu.unlock()
+	}
+	active := h.jobs.all.any(jobs_active(it.state))
+	if h.was_active && !active {
+		h.runs_ended++
+	}
+	h.was_active = active
 }
 
 // ---- commands of the user ----
@@ -541,6 +566,10 @@ fn (h &Hub) view_mac(m &HubMac) ViewMac {
 		mem_free_mb: m.last.mem_free_mb
 		gap_s:       m.last.gap_s
 		away_since:  m.away
+		thermal:     m.last.metrics.thermal
+		no_fan:      !m.last.metrics.fan
+		pressure:    m.last.metrics.pressure
+		held:        h.mac_hold(m.name)
 		jobs:        m.last.jobs.map(ViewJob{
 			id:      it.id
 			seconds: it.seconds
@@ -899,7 +928,8 @@ fn (mut h Hub) live(mut l Link, hello PlaceHello, own bool) ! {
 
 // spoke_cfg is what a Mac is told after its `hello`. Its places: the number it asks for, else its entry in the configuration,
 // else one per core. The hub itself needs no relay and serves no program. Pages go to a spoke only when the configuration has a
-// program to serve (`serve`): without it nothing on the spoke answers at pages_to.
+// program to serve (`serve`): without it nothing on the spoke answers at pages_to. The cleanup of the configuration goes to the
+// spokes only (cleanup.v).
 fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
 	places := if hello.places > 0 {
 		hello.places
@@ -922,6 +952,7 @@ fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
 		copy_port:        if listed { cc.port } else { 0 }
 		copy_mode:        if listed { cc.mode } else { '' }
 		copy_max_body_mb: if listed { cc.max_body_mb } else { 0 }
+		cleanup:          h.cfg.cleanup
 	}
 }
 
@@ -1040,15 +1071,98 @@ fn (h &Hub) waits(own bool) bool {
 	return h.jobs.all.any(it.state == .waiting && (own || !it.hub_only))
 }
 
-// better tells whether another place should take the waiting job instead of `s`: one that runs nothing when `s` has a job
-// already, or a free place of a spoke when `s` is a place of the hub (the spokes take the load first, even of a small run).
-// A lost or closed spoke has no ready place, so the hub never leaves a job to it; nor a hub-only job, which waits for the hub.
-fn (h &Hub) better(s &HubPlace) bool {
-	if s.busy() {
-		return h.places.any(it.ready && !it.closed && !it.busy() && h.waits(it.own))
+// may_give tells whether the ready place `s` takes the waiting job it would get (PLAN-BALANCE.md, balance.v): a free
+// place only when its Mac is the one balance_choose names; a place that runs a job (it holds the next one behind it) only
+// when no free place anywhere may take the job and balance_ahead names its Mac. A hub-only job is weighed among the hub
+// alone. True when nothing waits for `s`: give then looks for a job to take back. The mutex is held by the caller.
+fn (h &Hub) may_give(s &HubPlace) bool {
+	job := h.jobs.peek(s.own) or { return true }
+	macs := h.balance_macs(job.hub_only)
+	need := h.jobs.peak[job.id]
+	now := place_now()
+	if !s.busy() {
+		return (balance_choose(macs, need, h.cfg.priority, jobs_hub_name, now) or { return false }) == s.mac
 	}
-	return s.own && h.waits(false) && !h.jobs.all.any(it.state == .waiting && it.hub_only)
-		&& h.places.any(!it.own && it.ready && !it.closed && !it.busy())
+	if _ := balance_choose(macs, need, h.cfg.priority, jobs_hub_name, now) {
+		return false // a free place takes it
+	}
+	return (balance_ahead(macs, h.cfg.priority, jobs_hub_name) or { return false }) == s.mac
+}
+
+// balance_macs is every connected Mac as balance.v sees it, in a stable order (by name); only the hub for a hub-only
+// job. The mutex is held by the caller.
+fn (h &Hub) balance_macs(hub_only bool) []BalanceMac {
+	mut names := h.macs.keys()
+	names.sort()
+	mut out := []BalanceMac{cap: names.len}
+	for name in names {
+		m := h.macs[name] or { continue }
+		if m.away != '' || (hub_only && name != jobs_hub_name) {
+			continue
+		}
+		out << h.balance_mac(m)
+	}
+	return out
+}
+
+// balance_mac is one Mac for balance.v: its places (free, or running and ready to hold the next job), the jobs it runs,
+// the memory they have yet to grow to (expected peak less what each holds at its last `alive`, never negative; a job held
+// behind a running one replaces it and adds nothing), its metrics of the last `alive`. The mutex is held by the caller.
+fn (h &Hub) balance_mac(m &HubMac) BalanceMac {
+	mut idle, mut ahead, mut busy, mut pending := 0, 0, 0, 0
+	for s in h.places {
+		if s.mac != m.name || s.closed {
+			continue
+		}
+		runs := s.running()
+		for _, g in s.mine {
+			if g.stage == .running || (g.stage == .held && !runs) {
+				need := balance_need(h.jobs.peak[g.job.id])
+				pending += balance_still(need, hub_job_mb(m.last.jobs, g.job.id))
+			}
+		}
+		if s.busy() {
+			busy++
+			if s.ready {
+				ahead++
+			}
+		} else if s.ready {
+			idle++
+		}
+	}
+	return BalanceMac{
+		name:         m.name
+		metrics:      m.last.metrics
+		free_places:  idle
+		ahead_places: ahead
+		running:      busy
+		last_given:   m.given
+		pending_mb:   pending
+		settle_s:     h.settle_s
+	}
+}
+
+// hub_job_mb is the memory of the job `id` at the last `alive` of its Mac; 0 when it is not there (not started yet, or an
+// older spoke that does not measure it).
+fn hub_job_mb(jobs []PlaceJob, id string) int {
+	for j in jobs {
+		if j.id == id {
+			return j.mb
+		}
+	}
+	return 0
+}
+
+// mac_hold is why the Mac `name` may not take the job that waits for it now (balance_hold), '' when it may or when nothing
+// waits; 'no free place' is left out (the usual state of a busy Mac). For `spokd status`. The mutex is held by the caller.
+fn (h &Hub) mac_hold(name string) string {
+	job := h.jobs.peek(name == jobs_hub_name) or { return '' }
+	m := h.macs[name] or { return '' }
+	if m.away != '' || (job.hub_only && name != jobs_hub_name) {
+		return ''
+	}
+	why := balance_hold(h.balance_mac(m), h.jobs.peak[job.id], place_now())
+	return if why == 'no free place' { '' } else { why }
 }
 
 // wake makes every ready place look for a job. A place with a full queue looks anyway, once it has served it.
@@ -1061,6 +1175,17 @@ fn (mut h Hub) wake() {
 		if s.ready && !s.closed {
 			s.todo.try_push(Msg{ ev: 'look' })
 		}
+	}
+}
+
+// wake_waiting wakes the places while a job waits: a hold of balance.v ends with time (the 5 s rule, a cooler or freer
+// Mac at its next `alive`), not with an event of the list. Called by the beat, once a second.
+fn (mut h Hub) wake_waiting() {
+	h.mu.lock()
+	waiting := h.waits(true)
+	h.mu.unlock()
+	if waiting {
+		h.wake()
 	}
 }
 
@@ -1086,14 +1211,20 @@ fn (mut h Hub) giver(mut s HubPlace) {
 fn (mut h Hub) give(mut s HubPlace) {
 	for {
 		h.mu.lock()
-		if !s.ready || s.closed || h.closing || h.memo.paused || h.better(s) {
+		if !s.ready || s.closed || h.closing || h.memo.paused || !h.may_give(s) {
 			h.mu.unlock()
 			return
 		}
+		to_free := !s.busy()
 		job := h.jobs.take(s.mac, s.own, hub_now()) or {
 			h.mu.unlock()
 			h.look_release()
 			return
+		}
+		if to_free {
+			// a job beside the running ones: its memory is not visible yet (balance.v rule 3)
+			mut mac := h.macs[s.mac] or { &HubMac{} }
+			mac.given = place_now()
 		}
 		s.ready = false
 		mut g := &HubGive{
@@ -1240,6 +1371,12 @@ fn (mut h Hub) look_release() {
 				continue
 			}
 			mut g := h.movable(t.own) or { continue }
+			if tm := h.macs[t.mac] {
+				// a Mac that may not take a job (balance.v) does not take one back either
+				if balance_hold(h.balance_mac(tm), h.jobs.peak[g.job.id], place_now()) != '' {
+					continue
+				}
+			}
 			m := h.macs[g.mac] or { continue }
 			g.asked = place_now()
 			asks << g
@@ -1369,6 +1506,7 @@ fn (mut h Hub) on_place(mut s HubPlace, m Msg) ! {
 			d := json2.decode[PlaceDone](m.body)!
 			g.seconds = d.seconds
 			g.refs = d.results
+			g.peak_mb = d.peak_mb
 			s.results << g
 			if s.results.len == 1 {
 				h.next_results(mut s)
@@ -1441,6 +1579,9 @@ fn (mut h Hub) finish(mut s HubPlace, g &HubGive, ok bool, why string) {
 	s.mine.delete(g.key)
 	last := s.own || h.own_places() == 0
 	counted := h.jobs.finished(g.job.id, g.job.att, ok, why, g.seconds, last)
+	if counted && ok {
+		h.jobs.note_peak(g.job.id, g.peak_mb)
+	}
 	if counted && ok && g.after != '' {
 		h.memo.afters << HubAfter{g.job.id, g.after}
 		h.afterq.post()

@@ -78,6 +78,25 @@ as `spokd status` shows it, to `places` in the app's `spokd.json`:
 Without an entry, a spoke runs one job per core. The hub reads `spokd.json` when it starts: after an edit, run `spokd install hub` again
 in the app folder (it replaces the service; unfinished jobs go back on the list).
 
+Two optional entries of `spokd.json` say who gets the work and what a spoke does after each job:
+
+```json
+"priority": ["Tanguys-Macbook", "m1", "hub"],
+"cleanup": "zsh -c 'source ~/.zsh/freemem.zsh; freemem --calc'"
+```
+
+- `priority`: a waiting job goes to the first Mac in this order that has a free place and may take one (not too hot, memory
+  pressure not critical, the job's memory fits, no job given to it in the last 5 s while it runs others). A Mac not listed comes
+  after the listed ones; `hub` stays last unless listed. Without the entry: the spokes, then the hub. `places` stays the upper limit.
+  `spokd status` shows, under each Mac, its free memory, thermal level, fan and why it is held back.
+- `cleanup`: a command each spoke runs after each job ends, in the background, one at a time (a job that ends while it runs asks for
+  nothing more), in the home folder, stopped with its children after 2 minutes. Its output goes to `~/.spokd/logs/<name>/cleanup.log`;
+  a failure (for example a Mac without the file it sources) is said once in the spoke's log. Never run on the hub. Without the entry,
+  nothing runs.
+
+When a job ends (done, failed or stopped), whatever it left running in its process group is stopped. When a run ends (no job left
+waiting or running), each spoke restarts its `serve` program once, so the candles it loaded leave memory.
+
 ## Daily commands (on the hub)
 
 | Command | What it does |

@@ -76,9 +76,11 @@ What `spokd status` will look like (example, not real output):
 ```
 studies   61 done   4 failed   30 left
 hub    6 jobs   load 7.9/10   idle 0.0 s
+       free 5120 MB   thermal 0   fan
        scalper-v3     23 s   ~92 %   writing by-symbol
        volume-spike   11 s   ~40 %   loading SPY
 m1     8 jobs   load 7.4/8    idle 0.1 s
+       free 840 MB   thermal 0   fan   held: job given 2.1 s ago
        opening-fade    4 s   ~55 %   loading IWM
 m2     away since 14:02 (asleep or off)
 failed
@@ -228,6 +230,26 @@ replay. Measured on this Mac (2026-12-24, clang build, footprint): 152 MB idle, 
 first load without its disk cache reached 424 MB. Each study a page asks for stays loaded (Backtestd never unloads one), so on the 8 GB
 M1 the API grows with the number of different studies offloaded to it.
 
+Two more optional entries (PLAN-BALANCE.md):
+
+- `priority`, a list of Mac names: who gets a waiting job first. A job goes to the first Mac in this order that has a free place and
+  may take one; a Mac may not while it is too hot (thermal level 1 without a fan, 2 with one), its memory pressure is critical, the
+  job's memory (its peak of the last run, measured by the spoke; 1 GB when never measured) does not fit in what is free less what the
+  running jobs have yet to grow to, or it got a job less than 5 s ago while it runs others. A Mac that runs nothing may always take one
+  (unless its memory pressure or thermal level is critical), so a run never stalls. A Mac not listed comes after the listed ones; `hub` stays last unless listed. `places`
+  stays the upper limit. Each Mac sends its load, free and total memory, pressure, thermal level and fan in `alive`; `spokd status`
+  shows, under each Mac, its free memory, thermal level, fan, the pressure when not normal, and why it is held back.
+- `cleanup`, one command: sent to the spokes in `config`, never run on the hub. A spoke runs it after each job ends, in the background
+  and one at a time (a job that ends while it runs asks for nothing more), in its home folder, output to
+  `~/.spokd/logs/<name>/cleanup.log`, stopped with its whole process group after 2 minutes. A failure is said once in the spoke's log.
+  For Backtestd: `zsh -c 'source ~/.zsh/freemem.zsh; freemem --calc'`; a Mac without that file runs nothing and says so once.
+
+Nothing is left after a job: when it ends (done, failed or stopped) the spoke stops what still lives in its process group (TERM, then
+KILL after 2 s) and checks the group is empty before it reports the end. When a run ends (no job left waiting or running) the hub
+sends `serve` again with a new count of ended runs, and every spoke restarts its `serve` program once, so its loaded candles leave
+memory. All new fields are optional: an older spoke or hub ignores them (an older spoke still restarts its program, because the
+body of `serve` changed).
+
 ## 6. The repository
 
 `/Users/admin/CompilePlayGround/Spokd`, with its own git, next to Tradecore. Backtestd links to it: `Backtestd/backend/spokd -> ../../Spokd`.
@@ -239,6 +261,7 @@ Spokd/
   src/       link.v (connection, signatures)   find.v (broadcast)   hub.v   spoke.v   jobs.v (the list)
              files.v (sha256, copies)          relay.v (candles, pages)     serve.v (the API of a spoke)  status.v  main.v   *_test.v
              copy.v (candle snapshot to listed spokes, the local copy)       candles.v (the candle router of a listed spoke)
+             balance.v (who gets the next job)   metrics.v (what a Mac reports)   cleanup.v (the command after each job)
   tools/     build.sh  test.sh  candles_snapshot.sh (the hub's daily snapshot of Candlesourcd)
 ```
 

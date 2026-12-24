@@ -2,7 +2,8 @@ module main
 
 // view.v: the text of `spokd status` (SPOKD.md section 1). Pure: a View in, the text out.
 // No clock and no terminal: the caller passes the width and prints the result.
-// Layout: a summary line, one block per Mac (or "away since"), one line per job,
+// Layout: a summary line, one block per Mac (or "away since"): its header, a line with free memory, thermal, fan and
+// why it is held back, one line per job,
 // then the failures with their exact reason. Every line is cut to the width in
 // characters and has no trailing spaces. Control characters are removed from every
 // text that came from a program (a job line, a reason, a name).
@@ -29,6 +30,10 @@ pub:
 	gap_s       f64
 	away_since  string
 	jobs        []ViewJob
+	thermal     int    // 0 nominal .. 3+ critical (metrics.v)
+	no_fan      bool   // a MacBook Air: held from thermal 1
+	pressure    int    // 1 normal, 2 warn, 4 critical, 0 unknown
+	held        string // why it gets no new job now (balance.v), '' = it may
 }
 
 // ViewFail is one failed job: the job, the Mac it failed on and the exact reason.
@@ -99,7 +104,7 @@ fn view_clean(v View) View {
 		for j in m.jobs {
 			jobs << ViewJob{ id: view_strip(j.id), seconds: j.seconds, usual: j.usual, line: view_strip(j.line) }
 		}
-		macs << ViewMac{ name: view_strip(m.name), places: m.places, load: m.load, cores: m.cores, mem_free_mb: m.mem_free_mb, gap_s: m.gap_s, away_since: view_strip(m.away_since), jobs: jobs }
+		macs << ViewMac{ name: view_strip(m.name), places: m.places, load: m.load, cores: m.cores, mem_free_mb: m.mem_free_mb, gap_s: m.gap_s, away_since: view_strip(m.away_since), jobs: jobs, thermal: m.thermal, no_fan: m.no_fan, pressure: m.pressure, held: view_strip(m.held) }
 	}
 	mut fails := []ViewFail{}
 	for f in v.fails {
@@ -190,7 +195,7 @@ fn view_estimate(j ViewJob) string {
 	return '~${int(q)} %'
 }
 
-// view_mac_lines is the block of one Mac: its header line, then one line per job.
+// view_mac_lines is the block of one Mac: its header line, the line of what the load balancer sees, then one line per job.
 // A Mac that is away has no jobs and shows its "away since" time only.
 fn view_mac_lines(m ViewMac, c ViewCols, width int) []string {
 	if m.away_since != '' {
@@ -199,10 +204,29 @@ fn view_mac_lines(m ViewMac, c ViewCols, width int) []string {
 	mut out := []string{}
 	header := '${view_pad(m.name, c.name)}   ${view_rpad('${m.jobs.len}', c.count)} jobs   load ${view_pad(view_load_text(m), c.load)}   idle ${m.gap_s:.1f} s'
 	out << view_line(header, width)
+	out << view_line(view_indent + view_balance_text(m), width)
 	for j in m.jobs {
 		out << view_job_line(j, c, width)
 	}
 	return out
+}
+
+// view_balance_text is what the load balancer sees of a Mac (PLAN-BALANCE.md), on the line under its header: free memory,
+// the thermal level, fan or no fan, the memory pressure when not normal, and why it is held back. A spoke of an older
+// version sends no metrics: it shows thermal 0 and fan, which hold nothing back.
+fn view_balance_text(m ViewMac) string {
+	mut s := 'free ${m.mem_free_mb} MB   thermal ${m.thermal}   ${if m.no_fan {
+		'no fan'
+	} else {
+		'fan'
+	}}'
+	if m.pressure > 1 {
+		s += '   pressure ${m.pressure}'
+	}
+	if m.held != '' {
+		s += '   held: ${m.held}'
+	}
+	return s
 }
 
 // view_job_line is one job: id, seconds, estimate, and the last line the program printed.

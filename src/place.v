@@ -69,10 +69,12 @@ struct PlacePiece {
 	offset i64
 }
 
-// PlaceDone is the body of `done`: the time the program took and the files of the results.
+// PlaceDone is the body of `done`: the time the program took, the files of the results, and the peak memory of its
+// process group (PLAN-BALANCE.md "Memory per job"; 0 = never measured: it ended before the first sample, or an older spoke).
 struct PlaceDone {
 	seconds f64
 	results []FileRef
+	peak_mb int
 }
 
 // PlaceFailed is the body of `failed`: the time and the reason (the panic or error line, else the last line printed, and
@@ -88,6 +90,7 @@ pub:
 	id      string
 	seconds f64
 	line    string
+	mb      int // memory of its process group at the last sample (0 = not measured yet, or an older spoke)
 }
 
 // PlaceRun is a job in this Mac: fetching its files, held, then running. Fields are guarded by the mutex of Places.
@@ -104,6 +107,8 @@ mut:
 	held_at   f64
 	began     f64 // start of the program
 	proc      &Proc = unsafe { nil }
+	mem_mb    int // memory of its process group at the last sample (sample_memory)
+	peak_mb   int // the most seen
 }
 
 // PlaceOut is one thing for the shipper thread: kind 'finished' (run, code, seconds, error), 'want' (m), 'quit'.
@@ -147,7 +152,8 @@ pub:
 	tmp  string
 	logs string
 pub mut:
-	name string // told to the hub in `hello`; spoke.v sets it before work
+	name    string // told to the hub in `hello`; spoke.v sets it before work
+	cleanup &Cleanup = unsafe { nil } // asked for after each job (cleanup.v); nil = none (the hub, a test). Set before work
 mut:
 	mu       &sync.Mutex = sync.new_mutex()
 	disk     &sync.Mutex = sync.new_mutex() // taken before mu, never while mu is held
@@ -529,7 +535,10 @@ fn (mut s PlaceSess) runner() {
 			ev: 'ready'
 		}
 		code := if failure == '' { pr.wait() } else { -1 }
-		prev_end = place_now()
+		prev_end = place_now() // the time of the job; a child stopped below does not count in it
+		if failure == '' {
+			s.end_group(r, mut pr)
+		}
 		s.p.mu.lock()
 		s.running = unsafe { nil }
 		s.p.mu.unlock()
@@ -540,6 +549,19 @@ fn (mut s PlaceSess) runner() {
 			seconds: if failure == '' { prev_end - r.began } else { 0.0 }
 			error:   failure
 		}
+	}
+}
+
+// end_group makes sure nothing of a job is left once its program has ended (done, failed, or stopped): what lingers in
+// its process group is stopped (Proc.end_group), then the group is checked empty; a group that still lives is said, with
+// the job. Then the cleanup of this Mac, if any, is asked for (cleanup.v): in the background, so the next job starts now.
+fn (mut s PlaceSess) end_group(r &PlaceRun, mut pr Proc) {
+	if !pr.end_group() {
+		s.p.fail(s.id, 'job ${r.id}: its process group ${pr.pid} still lives after KILL')
+	}
+	if !isnil(s.p.cleanup) {
+		mut c := s.p.cleanup
+		c.kick()
 	}
 }
 
@@ -633,6 +655,7 @@ fn (mut s PlaceSess) verdict(o PlaceOut) Msg {
 	r := o.run
 	s.p.mu.lock()
 	stopped := r.stopped
+	peak := r.peak_mb
 	s.p.mu.unlock()
 	mut why := o.error
 	if stopped {
@@ -652,6 +675,7 @@ fn (mut s PlaceSess) verdict(o PlaceOut) Msg {
 			body := json2.encode(PlaceDone{
 				seconds: o.seconds
 				results: refs
+				peak_mb: peak
 			})
 			done := Msg{
 				ev:   'done'
@@ -746,9 +770,34 @@ fn (mut s PlaceSess) finish() {
 	os.rmdir_all(s.tmp) or {}
 }
 
-// jobs returns the running programs with their time and last line, for `alive`.
+// jobs returns the running programs with their time, last line and memory at the last sample, for `alive`.
 pub fn (mut p Places) jobs() []PlaceJob {
 	now := place_now()
+	mut runs := []&PlaceRun{}
+	mut mbs := []int{}
+	p.mu.lock()
+	for s in p.sess {
+		if !isnil(s.running) && !isnil(s.running.proc) {
+			runs << s.running
+			mbs << s.running.mem_mb
+		}
+	}
+	p.mu.unlock()
+	mut out := []PlaceJob{}
+	for i, r in runs {
+		out << PlaceJob{
+			id:      r.id
+			seconds: now - r.began
+			line:    r.proc.last_line()
+			mb:      mbs[i]
+		}
+	}
+	return out
+}
+
+// sample_memory measures the memory of every running program, its whole process group, with one ps call for all of
+// them (none when nothing runs), and keeps the peak of each for `done`. Called once a second, with `alive` (spoke.v).
+fn (mut p Places) sample_memory() {
 	mut runs := []&PlaceRun{}
 	p.mu.lock()
 	for s in p.sess {
@@ -757,15 +806,22 @@ pub fn (mut p Places) jobs() []PlaceJob {
 		}
 	}
 	p.mu.unlock()
-	mut out := []PlaceJob{}
-	for r in runs {
-		out << PlaceJob{
-			id:      r.id
-			seconds: now - r.began
-			line:    r.proc.last_line()
+	if runs.len == 0 {
+		return
+	}
+	r := os.exec(metrics_ps[..])
+	if r.exit_code != 0 {
+		return // no sample this second: the peak keeps what was seen
+	}
+	p.mu.lock()
+	for mut x in runs {
+		mb := metrics_group_rss_mb(r.output, x.proc.pid)
+		x.mem_mb = mb
+		if mb > x.peak_mb {
+			x.peak_mb = mb
 		}
 	}
-	return out
+	p.mu.unlock()
 }
 
 // release gives a job back to the hub when it has not started: it is dropped here (even while its files arrive)

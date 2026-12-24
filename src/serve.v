@@ -2,7 +2,8 @@
 // is its API, so that a page request the hub passes on (relay.v) is calculated on the spoke. Configuration: the optional top-level
 // "serve" of spokd.json, {build, needs, run}, with the meaning they have in a kind (config.v).
 // Hub: on each `serve` connection of a spoke it runs `build` (one build at a time, also with the build of a kind), lists `needs`
-// and sends `serve` {run, needs}; it sends it again to every spoke whenever that list changes (looked at every beat), and answers
+// and sends `serve` {run, needs, runs}; it sends it again to every spoke whenever that list changes (looked at every beat)
+// and when a run ends (`runs`, the count of hub.v note_run_end: the spoke restarts its program once, so its loaded candles go), and answers
 // `want` with `piece`s, as for a job. The hub's own places never serve: the hub runs its own app.
 // Spoke: asks for the files it lacks, installs them in its root, starts `run` there (own process group, log
 // ~/.spokd/logs/<name>/serve.log), starts it again 5 s after it ends, and at once (stopped first) when `serve` changes. It stops it,
@@ -30,6 +31,7 @@ const serve_log = 'serve.log'
 struct ServeSpec {
 	run   string
 	needs []FileRef
+	runs  int // runs ended on the hub (note_run_end): a new count changes the body, so the spoke restarts its program once
 }
 
 // ---- hub ----
@@ -97,6 +99,7 @@ fn (mut h Hub) serve_build() {
 fn (mut h Hub) serve_look() bool {
 	h.mu.lock()
 	idle := h.cfg.serve.run == '' || h.serves.len == 0 || h.closing
+	runs := h.runs_ended
 	h.mu.unlock()
 	if idle || !h.buildmu.try_lock() {
 		return false
@@ -112,6 +115,7 @@ fn (mut h Hub) serve_look() bool {
 		body: json2.encode(ServeSpec{
 			run:   h.cfg.serve.run
 			needs: refs
+			runs:  runs
 		})
 	}
 	frame_payload(m) or {

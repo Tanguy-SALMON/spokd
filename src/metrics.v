@@ -4,6 +4,8 @@
 module main
 
 import os
+import runtime
+import sync
 
 // metrics_notifyutil is called by absolute path: launchd gives PATH=/usr/bin:/bin:/usr/sbin:/sbin only.
 const metrics_notifyutil = '/usr/bin/notifyutil'
@@ -109,4 +111,63 @@ fn metrics_read_pressure() int {
 // metrics_read_total_mb is the installed memory (hw.memsize) in MB; 0 when unreadable.
 fn metrics_read_total_mb() int {
 	return int(spoke_sysctl('hw.memsize') / (1024 * 1024))
+}
+
+// metrics_thermal_s: the thermal level is read this often; notifyutil is a child process, never one every second.
+const metrics_thermal_s = 5.0
+
+// metrics_ps lists the process groups and their resident memory, one call for all jobs (place.v sample_memory).
+const metrics_ps = ['/bin/ps', '-axo', 'pgid=,rss=']!
+
+// MetricsOnce holds what is read once per program: the fan (system_profiler takes about a second) and the memory.
+@[heap]
+struct MetricsOnce {
+mut:
+	mu       &sync.Mutex = sync.new_mutex()
+	read     bool
+	fan      bool
+	total_mb int
+}
+
+// metrics_once is the one MetricsOnce of the program, hence a constant (as proc_guard).
+const metrics_once = &MetricsOnce{}
+
+// metrics_fixed returns the fan and the total memory of this Mac, read on the first call only. Call it before any socket
+// is opened (spoke_run does): system_profiler is a child, and a child inherits the open descriptors.
+fn metrics_fixed() (bool, int) {
+	mut o := unsafe { metrics_once }
+	o.mu.lock()
+	defer { o.mu.unlock() }
+	if !o.read {
+		o.fan = metrics_read_fan()
+		o.total_mb = metrics_read_total_mb()
+		o.read = true
+	}
+	return o.fan, o.total_mb
+}
+
+// MetricsSensor makes the MacMetrics of `alive` (spoke.v). Used by one thread only (the one that sends `alive`).
+struct MetricsSensor {
+mut:
+	thermal    int
+	thermal_at f64 // place_now() of the last read, 0 = never
+}
+
+// read returns the metrics of this Mac now: load, free memory and pressure each call (no child process), the thermal level
+// at most every 5 s, fan and total memory from metrics_fixed. now is place_now().
+fn (mut ms MetricsSensor) read(now f64) MacMetrics {
+	if ms.thermal_at == 0 || now - ms.thermal_at >= metrics_thermal_s {
+		ms.thermal = metrics_read_thermal()
+		ms.thermal_at = now
+	}
+	fan, total := metrics_fixed()
+	return MacMetrics{
+		cores:        runtime.nr_cpus()
+		load:         spoke_load()
+		mem_free_mb:  spoke_mem_free_mb()
+		mem_total_mb: total
+		pressure:     metrics_read_pressure()
+		thermal:      ms.thermal
+		fan:          fan
+	}
 }
