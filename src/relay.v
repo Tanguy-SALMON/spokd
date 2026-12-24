@@ -166,8 +166,9 @@ mut:
 @[heap]
 pub struct Pages {
 mut:
-	mu   &sync.Mutex = sync.new_mutex()
-	macs map[string]&PageMac
+	mu       &sync.Mutex = sync.new_mutex()
+	macs     map[string]&PageMac
+	priority []string // spokd.json "priority": who serves a page first when equally busy
 }
 
 // offer keeps a ready `page` Link of the Mac `mac` (it waits for the first bytes of a request).
@@ -198,7 +199,7 @@ pub fn (mut p Pages) gone(mac string) {
 	}
 }
 
-// pick chooses the Mac with a ready Link and the fewest requests in progress (ties: the first name in order), takes one of its
+// pick chooses the Mac with a ready Link and the fewest requests in progress (ties: the order of `priority`, then the name), takes one of its
 // Links and counts the request. Returns the Mac's record and the Link; none when no Mac has a ready Link.
 fn (mut p Pages) pick() ?(&PageMac, &Link) {
 	p.mu.lock()
@@ -207,8 +208,15 @@ fn (mut p Pages) pick() ?(&PageMac, &Link) {
 	}
 	mut names := p.macs.keys()
 	names.sort()
+	mut ordered := []string{}
+	for name in p.priority {
+		if name in names {
+			ordered << name
+		}
+	}
+	ordered << names.filter(it !in p.priority)
 	mut best := &PageMac(unsafe { nil })
-	for name in names {
+	for name in ordered {
 		m := p.macs[name] or { continue }
 		if m.links.len > 0 && (isnil(best) || m.busy < best.busy) {
 			best = m

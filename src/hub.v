@@ -216,6 +216,7 @@ pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
 		ln.close() or {}
 		return err
 	}
+	h.pages.priority = cfg.priority
 	if cfg.pages_port > 0 {
 		h.pages_ln = h.pages.serve(cfg.pages_port) or {
 			ln.close() or {}

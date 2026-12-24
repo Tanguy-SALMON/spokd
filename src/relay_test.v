@@ -684,3 +684,24 @@ struct RelayTestCount {
 mut:
 	n int
 }
+
+// Equally busy Macs: the order of `priority` decides, not the name; a busier one is passed over.
+fn test_relay_pages_priority_decides_ties() {
+	mut p := &Pages{
+		priority: ['B']
+	}
+	for name in ['A', 'B'] {
+		relay_test_dead_link(name, mut p)!
+		relay_test_dead_link(name, mut p)!
+	}
+	mut first, l1 := p.pick() or { panic('no Mac') }
+	assert first == p.macs['B'] or { panic('B') }
+	mut second, l2 := p.pick() or { panic('no Mac') }
+	assert second == p.macs['A'] or { panic('A') }
+	p.finish(mut first)
+	p.finish(mut second)
+	l1.close()
+	l2.close()
+	p.gone('A')
+	p.gone('B')
+}
