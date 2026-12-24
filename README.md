@@ -111,6 +111,7 @@ mindmap
       beacon UDP 8141 every 2 s
       hub TCP 8140, spokes dial in
       candle relay 18122 on each spoke
+      candle copy 18124 on listed spokes, settled ranges
       page relay 18103, not wired yet
     Security
       shared 32 byte key

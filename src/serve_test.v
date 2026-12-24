@@ -259,12 +259,12 @@ fn test_serve_none_without_the_entry_and_none_on_the_hub_itself() {
 	time.sleep(1500 * time.millisecond)
 	assert r.links() == 0, 'no program to serve: no page Link'
 	assert st_ask(r.cfg.pages_port, '/a') == ''
-	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{0, '', 0, false}
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{0, '', 0, false, 0, '', 0}
 	assert !os.exists(r.dir + '/pids')
 	r.end_spoke()
 	r.finish()
 	mut s := st_rig('own', 'exec sleep 600')!
 	assert s.hub.spoke_cfg(PlaceHello{ name: 'hub', cores: 2 }, true).serve == false, 'the hub runs its own app'
-	assert s.hub.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{s.cfg.candles_port, s.cfg.pages_to, 0, true}
+	assert s.hub.spoke_cfg(PlaceHello{ name: 'a', cores: 2 }, false) == SpokeCfg{s.cfg.candles_port, s.cfg.pages_to, 0, true, 0, '', 0}
 	s.finish()
 }

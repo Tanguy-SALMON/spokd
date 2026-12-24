@@ -3,12 +3,16 @@
 // restarts when it dies (a LaunchDaemon with KeepAlive, running as that user), and the spoke keeps the Mac awake on the power
 // adapter (spoke.v, spoke_keep_awake). Order: refuse root and a Mac with the hub service, the key (as `join`: the 6-digit code
 // typed, the hub at --hub, or found by its beacon, else by the scan of the /24: scan.v), the program in
-// ~/.spokd/bin, the plist in ~/.spokd, then the three sudo steps. sudo asks the password itself on the terminal: this program
+// ~/.spokd/bin, the plist in ~/.spokd, then the four sudo steps. sudo asks the password itself on the terminal: this program
 // never reads or stores a password.
+// Both installs stop the old job (bootout), wait until launchd no longer knows it (launchctl print fails), then load the new
+// one (bootstrap, tried again while it fails). The output of those three launchctl steps is kept, not shown: a reinstall
+// used to print "Bootstrap failed: 5: Input/output error" at every try while the old job was leaving. It is shown only in
+// the error when loading finally fails.
 // `spokd install hub [--config path]`, once on the main Mac by its normal user, no sudo: `spokd hub` runs as a LaunchAgent of
 // that user (gui/<uid>, from the login on, again when it stops). Order: refuse root and a Mac with the spoke daemon, load the
 // configuration (kept as an absolute path), refuse a hub started by hand, the key (made as `spokd hub` makes it), the program in ~/.spokd/bin, the plist in
-// ~/Library/LaunchAgents, then launchctl bootout and bootstrap. One Mac has one of the two: the hub already works as a spoke.
+// ~/Library/LaunchAgents, then launchctl bootout, the wait and bootstrap. One Mac has one of the two: the hub already works as a spoke.
 // The plist texts and the launchctl commands come from pure functions (install_plist, install_steps, install_hub_plist,
 // install_hub_steps), so the tests check them without loading anything. Tests: src/install_test.v; the real program with a
 // fake sudo and a fake launchctl in src/main_test.v.
@@ -42,20 +46,32 @@ const install_hub_log_name = 'hub.log'
 // install_names_refused: a spoke with one of these names would mix its job logs (logs/<name>) with the hub's or a log file.
 const install_names_refused = ['', jobs_hub_name, install_log_name, install_hub_log_name]
 
-// bootout may return before the old job is gone: bootstrap is tried again, every 0.5 s for up to 10 s.
+// bootout may return before the old job is gone: launchctl print is asked every 0.5 s for up to 10 s until the job is not
+// known any more, then bootstrap is tried on the same schedule while it fails.
 const install_retry_ms = 500
 const install_retries = 20
 
-// InstallStep is one command run with sudo. may_fail: its failure is ignored; retry: tried again while it fails.
+// InstallStep is one command (with sudo for the spoke). may_fail: its failure is ignored. retry: tried again while it
+// fails. until_gone: asked again while it succeeds (`launchctl print` of a job still there), never an error. quiet: what it
+// prints is kept, not shown, and goes into the error when the step finally fails.
 struct InstallStep {
-	what     string
-	args     []string
-	may_fail bool
-	retry    bool
+	what       string
+	args       []string
+	may_fail   bool
+	retry      bool
+	until_gone bool
+	quiet      bool
 }
 
-// InstallRun runs a command on the terminal of the user and returns its exit code (a function, so tests run none).
-type InstallRun = fn (args []string) int
+// InstallOut is the exit code of a command and, for a quiet one, what it printed (stdout and stderr).
+struct InstallOut {
+	code   int
+	output string
+}
+
+// InstallRun runs a command and waits for it: on the terminal of the user, or with its output kept when quiet (a
+// function, so tests run none).
+type InstallRun = fn (args []string, quiet bool) InstallOut
 
 // main_install is `spokd install`: the real home, the real user, the real sudo.
 fn main_install(opt map[string]string) ! {
@@ -217,27 +233,49 @@ fn install_steps(tmp string) []InstallStep {
 			what:     'stop the spoke installed before'
 			args:     [install_sudo, install_launchctl, 'bootout', 'system/${install_label}']
 			may_fail: true // not loaded yet
+			quiet:    true
+		},
+		InstallStep{
+			what:       'wait until the spoke installed before is gone'
+			args:       [install_sudo, install_launchctl, 'print', 'system/${install_label}']
+			until_gone: true // print fails (113) once launchd no longer knows the job
+			quiet:      true
 		},
 		InstallStep{
 			what:  'start the spoke (launchctl bootstrap)'
 			args:  [install_sudo, install_launchctl, 'bootstrap', 'system', install_plist_file]
-			retry: true // the old job may still be leaving
+			retry: true // the old job may still be leaving after the wait
+			quiet: true
 		},
 	]
 }
 
-// install_apply runs the steps in order; the first that fails (and may not) is an error that names it.
+// install_apply runs the steps in order; the first that fails (and may not) is an error that names it, with what the
+// command printed when it was quiet. A wait step (until_gone) is never an error: after its last try, bootstrap decides.
 fn install_apply(steps []InstallStep, run InstallRun, retry_ms int) ! {
 	for s in steps {
-		mut code := run(s.args)
-		for n := 1; code != 0 && s.retry && n < install_retries; n++ {
+		mut out := run(s.args, s.quiet)
+		for n := 1; n < install_retries && install_again(s, out.code); n++ {
 			time.sleep(retry_ms * time.millisecond)
-			code = run(s.args)
+			out = run(s.args, s.quiet)
 		}
-		if code != 0 && !s.may_fail {
-			return error('install: cannot ${s.what} (exit code ${code})')
+		if out.code != 0 && !s.may_fail && !s.until_gone {
+			return error(install_failed(s, out))
 		}
 	}
+}
+
+// install_again: a wait step is asked again while the job is still there (exit code 0), a retry step while it fails.
+fn install_again(s InstallStep, code int) bool {
+	return (s.until_gone && code == 0) || (s.retry && code != 0)
+}
+
+// install_failed is the error of the step s that failed with out: the step, the exit code, and the last thing the command
+// printed (one line) when there is one.
+fn install_failed(s InstallStep, out InstallOut) string {
+	msg := 'install: cannot ${s.what} (exit code ${out.code})'
+	said := out.output.trim_space().split_into_lines().map(it.trim_space()).filter(it != '').join(' / ')
+	return if said == '' { msg } else { '${msg}: ${said}' }
 }
 
 // install_done is what `spokd install` prints at the end.
@@ -247,19 +285,25 @@ log: ${log}
 to remove it: sudo launchctl bootout system/${install_label}; sudo rm ${install_plist_file}'
 }
 
-// install_terminal runs a command on the terminal of this program (sudo asks the password there) and waits for it.
-fn install_terminal(args []string) int {
+// install_terminal runs a command and waits for it. Not quiet: on the terminal of this program (sudo asks the password
+// there). Quiet: its stdout and stderr are kept and returned (sudo still asks on the terminal itself, /dev/tty, when its
+// earlier answer has expired).
+fn install_terminal(args []string, quiet bool) InstallOut {
+	if quiet {
+		r := os.exec(args)
+		return InstallOut{r.exit_code, r.output}
+	}
 	mut p := os.new_process(args[0])
 	p.set_args(args[1..])
 	p.run()
 	if p.pid <= 0 {
 		p.close()
-		return -1
+		return InstallOut{-1, ''}
 	}
 	p.wait()
 	code := p.code
 	p.close()
-	return code
+	return InstallOut{code, ''}
 }
 
 // ---- the hub as a service ----
@@ -396,11 +440,19 @@ fn install_hub_steps(uid int, plist string) []InstallStep {
 			what:     'stop the hub service installed before'
 			args:     [install_hub_launchctl, 'bootout', 'gui/${uid}/${install_hub_label}']
 			may_fail: true // not loaded yet
+			quiet:    true
+		},
+		InstallStep{
+			what:       'wait until the hub service installed before is gone'
+			args:       [install_hub_launchctl, 'print', 'gui/${uid}/${install_hub_label}']
+			until_gone: true // print fails (113) once launchd no longer knows the job
+			quiet:      true
 		},
 		InstallStep{
 			what:  'start the hub service (launchctl bootstrap)'
 			args:  [install_hub_launchctl, 'bootstrap', 'gui/${uid}', plist]
-			retry: true // the old job may still be leaving
+			retry: true // the old job may still be leaving after the wait
+			quiet: true
 		},
 	]
 }

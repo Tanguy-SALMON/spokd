@@ -48,6 +48,106 @@ fn test_config_defaults_and_root() {
 	assert k.list == '' && k.build == '' && k.dir == '' && k.after == ''
 	assert k.env.len == 0
 	assert c.serve.run == '' && c.serve.needs.len == 0, 'no "serve": no program to serve'
+	assert c.candles_copy == CandlesCopy{}, 'a file without "candles_copy" loads: no copy'
+}
+
+// config_test_copy: the minimal file with a "candles_copy" made of the three required fields and `extra` (',"k":v...' or '').
+fn config_test_copy(extra string) string {
+	return config_test_min.all_before_last('}') +
+		',"candles_copy":{"build":"tools/snap.sh","root":"/tmp/ch","macs":["m2"]${extra}}}'
+}
+
+// test_config_candles_copy: the optional "candles_copy": the required fields, the defaults, and every value given.
+fn test_config_candles_copy() {
+	p := config_test_write('copy', config_test_copy(''))
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	c := config_load(p)!
+	assert c.candles_copy == CandlesCopy{
+		build:       'tools/snap.sh'
+		root:        '/tmp/ch'
+		macs:        ['m2']
+		port:        18124
+		settle_s:    3600
+		at:          '05:15'
+		mode:        'shadow'
+		max_body_mb: 16
+	}
+	q := config_test_write('copy-all', config_test_copy(',"port":18130,"settle_s":21600,"at":"00:00","mode":"local","max_body_mb":1'))
+	defer {
+		os.rmdir_all(os.dir(q)) or {}
+	}
+	d := config_load(q)!.candles_copy
+	assert d.port == 18130 && d.settle_s == 21600 && d.at == '00:00' && d.mode == 'local'
+		&& d.max_body_mb == 1
+	r := config_test_write('copy-two', config_test_min.all_before_last('}') +
+		',"candles_copy":{"build":"b","root":"/r","macs":["Tanguys-Macbook","m3"],"at":"23:59"}}')
+	defer {
+		os.rmdir_all(os.dir(r)) or {}
+	}
+	e := config_load(r)!.candles_copy
+	assert e.macs == ['Tanguys-Macbook', 'm3'] && e.at == '23:59'
+}
+
+// test_config_candles_copy_missing_and_bad_values: each mistake is refused and the error names the field.
+fn test_config_candles_copy_missing_and_bad_values() {
+	min := config_test_min.all_before_last('}')
+	for bad, why in {
+		min + ',"candles_copy":{"root":"/r","macs":["m2"]}}':                  'missing field "candles_copy.build"'
+		min + ',"candles_copy":{"build":"b","macs":["m2"]}}':                  'missing field "candles_copy.root"'
+		min + ',"candles_copy":{"build":"b","root":"/r"}}':                    'missing field "candles_copy.macs"'
+		min + ',"candles_copy":"x"}':                                          '"candles_copy" must be an object'
+		config_test_copy(',"prot":18124'):                                     'unknown field "candles_copy.prot"'
+		min + ',"candles_copy":{"build":" ","root":"/r","macs":["m2"]}}':      '"candles_copy.build" is empty'
+		min + ',"candles_copy":{"build":"b","root":"r/x","macs":["m2"]}}':     '"candles_copy.root" must be an absolute path'
+		min + ',"candles_copy":{"build":"b","root":"~/x","macs":["m2"]}}':     '"candles_copy.root" must be an absolute path'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":[]}}':          '"candles_copy.macs" names no spoke'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":"m2"}}':        '"candles_copy.macs" must be an array of strings'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":["hub"]}}':     '"candles_copy.macs[0]" is not the name of a spoke'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":["m2",""]}}':   '"candles_copy.macs[1]" is not the name of a spoke'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":["a b"]}}':     '"candles_copy.macs[0]" is not the name of a spoke'
+		min + ',"candles_copy":{"build":"b","root":"/r","macs":["m2","m2"]}}': 'names m2 twice'
+		config_test_copy(',"port":8120'):                                      '"candles_copy.port" 8120 is already used'
+		config_test_copy(',"port":8103'):                                      '"candles_copy.port" 8103 is already used'
+		config_test_copy(',"port":18122'):                                     '"candles_copy.port" 18122 is already used'
+		config_test_copy(',"port":8102'):                                      '"candles_copy.port" 8102 is already used'
+		config_test_copy(',"port":0'):                                         '"candles_copy.port"'
+		config_test_copy(',"port":"18124"'):                                   '"candles_copy.port"'
+		config_test_copy(',"settle_s":59'):                                    '"candles_copy.settle_s" must be at least 60'
+		config_test_copy(',"settle_s":"3600"'):                                '"candles_copy.settle_s" must be a whole number'
+		config_test_copy(',"at":"5:15"'):                                      '"candles_copy.at" must be a time HH:MM'
+		config_test_copy(',"at":"24:00"'):                                     '"candles_copy.at" must be a time HH:MM'
+		config_test_copy(',"at":"05:60"'):                                     '"candles_copy.at" must be a time HH:MM'
+		config_test_copy(',"at":"05-15"'):                                     '"candles_copy.at" must be a time HH:MM'
+		config_test_copy(',"mode":"live"'):                                    '"candles_copy.mode" must be "shadow" or "local"'
+		config_test_copy(',"max_body_mb":0'):                                  '"candles_copy.max_body_mb" must be from 1 to 1024'
+		config_test_copy(',"max_body_mb":2000'):                               '"candles_copy.max_body_mb" must be from 1 to 1024'
+	} {
+		q := config_test_write('copy-bad', bad)
+		config_load(q) or {
+			assert err.msg().contains(why), '${bad}: ${err.msg()}'
+			os.rmdir_all(os.dir(q)) or {}
+			continue
+		}
+		os.rmdir_all(os.dir(q)) or {}
+		assert false, 'accepted: ${bad}'
+	}
+	// the port check follows the file: another candles_port frees 18122 and takes its own
+	p := config_test_write('copy-port', '{"candles_port":18130,' + config_test_copy(',"port":18122')[1..])
+	defer {
+		os.rmdir_all(os.dir(p)) or {}
+	}
+	assert config_load(p)!.candles_copy.port == 18122
+	q := config_test_write('copy-port2', '{"candles_port":18130,' + config_test_copy(',"port":18130')[1..])
+	defer {
+		os.rmdir_all(os.dir(q)) or {}
+	}
+	config_load(q) or {
+		assert err.msg().contains('18130 is already used')
+		return
+	}
+	assert false, 'the port of candles_port was accepted for the copy'
 }
 
 // test_config_serve: the optional "serve" holds build, needs and run only; run and needs are required.
@@ -176,7 +276,7 @@ fn test_config_real_file() {
 	assert c.hub_port == 8140 && c.find_port == 8141
 	assert c.candles_port == 18122 && c.candles_to == '127.0.0.1:8120'
 	assert c.pages_port == 18103 && c.pages_to == '127.0.0.1:8102'
-	assert c.places['hub'] == 6 && c.places['m1'] == 6
+	assert c.places['hub'] == 6 && c.places['m1'] == 8
 	k := c.kinds['studies']
 	assert k.env['CANDLESOURCD_URL'] == 'http://127.0.0.1:18122'
 	// BACKTESTD_ALGOMATIC_SOURCE was removed from the real file on purpose: it must not come back

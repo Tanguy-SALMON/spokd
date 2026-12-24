@@ -141,7 +141,9 @@ and shows it live, refreshed every second. A percentage is time spent against us
 - **Files by content:** each program or input file has a sha256. The hub sends only what the spoke lacks. All Macs always run the same version.
 - **Results:** received in a temporary folder, checked, then moved into place. A job that fails changes nothing on the hub.
 - **Shared files have one writer:** `survivors/best.json` is updated on the hub, one study at a time, after the place is already free.
-- **Candles stay on the hub.** The program asks `127.0.0.1` on its own Mac, and the spoke passes the request to the hub's Candlesourcd.
+- **Candles come from the hub, or from a copy on a listed spoke.** The program asks `127.0.0.1:18122` on its own Mac. On most Macs the
+  spoke passes the request to the hub's Candlesourcd, byte for byte. A spoke named in `candles_copy.macs` may answer a settled range from
+  its own read-only copy instead (below, "Candles on a spoke"); everything else still goes to the hub.
 - **Pages:** the hub listens on `127.0.0.1:18103` (`pages_port`) and passes each request to the spoke with the fewest requests in progress.
   Backtestd sends its pages there when it is busy (`backend/src/serve/offload.v`, `BACKTESTD_PEERS` in `start.sh`), and calculates
   itself if no spoke answers. The API on the spoke is the one program the configuration names in `serve` (section 5): the hub builds
@@ -150,6 +152,35 @@ and shows it live, refreshed every second. A percentage is time spent against us
   change, and stops it, with all its children, when the connection ends or the spoke stops. It uses no place. While another program already answers at `pages_to` (an old API, a tunnel) it does not start it, and looks again every 5 s. A spoke takes page
   requests only once its program answers at `pages_to`; before that, without `serve`, or when no spoke is there, the hub closes the
   request at once and Backtestd calculates the page itself.
+
+### Candles on a spoke
+
+A spoke listed in the optional `candles_copy` of `spokd.json` (`macs`; today only m2 is planned) gets a copy of the hub's candles and
+answers settled ranges by itself. The design and every check are in [PLAN-CANDLES.md](PLAN-CANDLES.md); the rest of the Macs are not changed.
+
+- **Snapshot on the hub.** Once a day at `candles_copy.at` (default 05:15, after the US close), or when none exists, the hub runs
+  `candles_copy.build` (`tools/candles_snapshot.sh`). It checks that the hub's Candlesourcd is healthy and not catching up, takes a
+  consistent read-only copy of its database (`VACUUM INTO`), checks it, writes `manifest.json` (snapshot id, `settled_until` = the
+  snapshot time minus `candles_copy.settle_s`, which the hub passes to the build as `CANDLES_SETTLE_S`; every iex/binance 1Min series with its first and last minute) and publishes it under
+  `candles_copy.root` (`snap/<id>/`, the newest id in `latest`). No `.env`, key or admin token is copied.
+- **Delivery (`copy` link, `src/copy.v`).** The hub sends the snapshot only to the spokes in `macs`; files travel by sha256 like a job's
+  files, into `~/.spokd/candles/incoming/<id>/`, all or nothing. The spoke checks the shas and the schema, clones the files into
+  `~/.spokd/candles/run/<id>/` and starts that Candlesourcd on 127.0.0.1 (port `candles_copy.port`, 18124 by default; another free port
+  while an older copy still answers) with only `HOME`, `PATH`, `CANDLESOURCD_OFFLINE=1`, `CANDLESOURCD_SIP=0` and
+  `CANDLESOURCD_SERVE_STORED=1` in its environment: it collects nothing and has no secret. It becomes the active copy only after its
+  health and a probe of one series pass; then the previous copy is stopped and deleted. Ended: started again after 5 s. Hub lost: the copy
+  keeps answering settled ranges. Its log is `~/.spokd/logs/<name>/candles.log`.
+- **Router (`src/candles.v`).** On a listed spoke, each request on 18122 is read up to the end of its head, then answered locally only when
+  all of these hold: an active copy in mode `local`; `GET /v1/candles` with only `symbol`, `timeframe`, `from`, `to`, `limit`, `_`, no
+  body, head under 16 KB; `timeframe=1Min`, decimal `from <= to`, `limit` 1 to 20000; `to + 60 <= settled_until`; and the local answer
+  is 200 within 10 s and under `max_body_mb`, with source iex or binance equal to the manifest's, state ready, `complete_until` covering
+  `to + 60` and not past the snapshot's last minute, and `from` not before the series' first minute. A local answer carries
+  `X-Spokd-Candles: local <id>` and `Connection: close`. Anything else (`/v1/series`, `source=`, a live edge, a 409, a timeout) goes to
+  the hub with the bytes already read, and the hub's answer reaches the program unchanged. Local and hub rows are never mixed in one answer.
+- **Shadow first.** In mode `shadow` (the default) the hub answers every request; for each one the rule accepts, the copy is asked after
+  the program is served and its candles, source and truncated flag are compared. Every request gives one line in
+  `~/.spokd/logs/<name>/candles-router.log`: `local`, `hub <check>`, `shadow same`, `shadow diff <what>` or `shadow skip <check>`.
+  Mode `local` is for after a shadow night with no `diff` (PLAN-CANDLES.md T10-T12).
 
 ### Security
 
@@ -166,7 +197,8 @@ A spoke runs programs that the hub sends, so it must be sure who the hub is.
   restart the hub, and pair each spoke again.
 - At each connection, both sides prove that they know it (HMAC-SHA256 on random numbers). Every message is then signed.
 - Messages are signed, not encrypted: someone on your network could read candles and results, but not change them or send work.
-- A spoke gives access to two addresses only: the hub's Candlesourcd, and its own Backtestd API.
+- A spoke gives access to two addresses only: the hub's Candlesourcd, and its own Backtestd API. A spoke in `candles_copy.macs` also
+  runs its candle copy, on 127.0.0.1 only; the snapshot holds candles and the series list, never a `.env`, key or token.
 
 ## 4. Keeping the spokes available
 
@@ -206,7 +238,8 @@ Spokd/
   SPOKD.md  README.md  NOTICE (cote's licence)  v.mod
   src/       link.v (connection, signatures)   find.v (broadcast)   hub.v   spoke.v   jobs.v (the list)
              files.v (sha256, copies)          relay.v (candles, pages)     serve.v (the API of a spoke)  status.v  main.v   *_test.v
-  tools/     build.sh  test.sh
+             copy.v (candle snapshot to listed spokes, the local copy)       candles.v (the candle router of a listed spoke)
+  tools/     build.sh  test.sh  candles_snapshot.sh (the hub's daily snapshot of Candlesourcd)
 ```
 
 ## 7. Plan

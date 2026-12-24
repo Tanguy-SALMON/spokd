@@ -1,6 +1,13 @@
 # PLAN-CANDLES: a local Candlesourcd on a spoke, delivered by Spokd, with the hub as fallback
 
-Status: plan only (2026-12-24). Nothing here has been built or run. Author: the Advisor. Executors: the agents in section 7.
+Status (2026-12-24): code and tests written, not deployed. Author: the Advisor. Executors: the agents in section 7.
+- T0 decisions (user): D-1 yes (Candlesourcd `CANDLESOURCD_SERVE_STORED`), D-2 trimmed copy, D-3 settle 1 h, D-4 m2 only (its spoke
+  name is `Tanguys-Macbook`), D-5 yes (the copy keeps serving when the hub is lost), D-6 daily; D-7 done by T8.
+- Written: T1 (the switch is in the Candlesourcd source), T2 `tools/candles_snapshot.sh`, T3 `candles_copy` in `src/config.v`, T4/T5
+  `src/copy.v`, T6 `src/candles.v` (router, wired in `src/relay.v` and `src/spoke.v`), T7 `src/candles_test.v` and a case in
+  `src/relay_test.v`, T8 SPOKD.md "Candles on a spoke", ARCHITECTURE.md, README.md.
+- Open: no `candles_copy` block in `Backtestd/spokd.json` yet; the running hub and spokes still run the build without it; T9 (hub pilot),
+  T10 (shadow night on m2), T11 (parity), T12 (local mode), T13 (drift check) not done.
 
 ## 0. Question and bar
 

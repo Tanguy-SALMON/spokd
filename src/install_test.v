@@ -14,20 +14,33 @@ fn it_dir(name string) string {
 	return d
 }
 
-// ItRun is a fake sudo: it records every command and answers with the codes given, one per call (0 when none is left).
+// ItRun is a fake sudo: it records every command (and whether it was quiet) and answers with the codes given, one per
+// call; when none is left, 113 to a `print` (the job is gone) and 0 to the rest. A quiet command that fails prints `said`.
 @[heap]
 struct ItRun {
+	said string
 mut:
 	calls [][]string
+	quiet []bool
 	codes []int
 }
 
 fn (mut r ItRun) runner() InstallRun {
-	return fn [mut r] (args []string) int {
+	return fn [mut r] (args []string, quiet bool) InstallOut {
 		r.calls << args
-		return if r.codes.len > 0 { r.codes.pop_left() } else { 0 }
+		r.quiet << quiet
+		code := if r.codes.len > 0 {
+			r.codes.pop_left()
+		} else if 'print' in args {
+			113
+		} else {
+			0
+		}
+		return InstallOut{code, if quiet && code != 0 { r.said } else { '' }}
 	}
 }
+
+const it_said = 'Bootstrap failed: 5: Input/output error\nTry re-running the command as root for richer errors.\n'
 
 fn test_install_refuses_root() {
 	install_refuse_root(0, 'spokd install', 'why') or {
@@ -94,27 +107,34 @@ fn test_install_args_as_given() {
 	}) == ['/p', 'spoke', '--hub', 'h', '--name', 'm1']
 }
 
-fn test_install_steps_are_the_three_sudo_commands() {
+fn test_install_steps_are_the_four_sudo_commands() {
 	s := install_steps('/t/x.plist')
 	assert s.map(it.args) == [
 		['/usr/bin/sudo', '/usr/bin/install', '-o', 'root', '-g', 'wheel', '-m', '644', '/t/x.plist',
 			'/Library/LaunchDaemons/com.spokd.spoke.plist'],
 		['/usr/bin/sudo', '/bin/launchctl', 'bootout', 'system/com.spokd.spoke'],
+		['/usr/bin/sudo', '/bin/launchctl', 'print', 'system/com.spokd.spoke'],
 		['/usr/bin/sudo', '/bin/launchctl', 'bootstrap', 'system',
 			'/Library/LaunchDaemons/com.spokd.spoke.plist'],
 	]
-	assert s.map(it.may_fail) == [false, true, false]
-	assert s.map(it.retry) == [false, false, true]
+	assert s.map(it.may_fail) == [false, true, false, false]
+	assert s.map(it.until_gone) == [false, false, true, false]
+	assert s.map(it.retry) == [false, false, false, true]
+	// the copy stays on the terminal (sudo asks the password there); launchctl's messages are kept
+	assert s.map(it.quiet) == [false, true, true, true]
 }
 
-fn test_install_apply_ignores_bootout_and_tries_bootstrap_again() {
+fn test_install_apply_waits_for_the_old_job_and_keeps_launchctl_quiet() {
 	steps := install_steps('/t/x.plist')
-	// not loaded yet (bootout 3), the old job still leaving (bootstrap 5 twice)
+	// not loaded yet (bootout 3), still known twice (print 0), gone (print 113), still leaving (bootstrap 5 twice)
 	mut r := &ItRun{
-		codes: [0, 3, 5, 5, 0]
+		said:  it_said
+		codes: [0, 3, 0, 0, 113, 5, 5, 0]
 	}
 	install_apply(steps, r.runner(), 1)!
-	assert r.calls.len == 5 && r.calls[4][2] == 'bootstrap'
+	assert r.calls.map(it[2]) == ['-o', 'bootout', 'print', 'print', 'print', 'bootstrap', 'bootstrap',
+		'bootstrap']
+	assert r.quiet == [false, true, true, true, true, true, true, true]
 	// a copy that fails stops everything, and the error names the step
 	mut c := &ItRun{
 		codes: [1]
@@ -122,19 +142,37 @@ fn test_install_apply_ignores_bootout_and_tries_bootstrap_again() {
 	install_apply(steps, c.runner(), 1) or {
 		assert err.msg() == 'install: cannot copy the plist to /Library/LaunchDaemons/com.spokd.spoke.plist (exit code 1)'
 		assert c.calls.len == 1
-		// bootstrap that never works: an error after install_retries tries
-		mut b := &ItRun{
-			codes: []int{len: 2 + install_retries, init: if index < 2 { 0 } else { 5 }}
-		}
-		install_apply(steps, b.runner(), 1) or {
-			assert err.msg().contains('cannot start the spoke') && err.msg().contains('exit code 5')
-			assert b.calls.len == 2 + install_retries
-			return
-		}
-		assert false, 'bootstrap failure accepted'
 		return
 	}
 	assert false, 'copy failure accepted'
+}
+
+fn test_install_apply_shows_launchctl_only_when_bootstrap_finally_fails() {
+	steps := install_steps('/t/x.plist')
+	// bootstrap that never works: an error after install_retries tries, with what launchctl said, on one line
+	mut b := &ItRun{
+		said:  it_said
+		codes: []int{len: 3 + install_retries, init: if index < 2 {
+			0
+		} else if index == 2 {
+			113
+		} else {
+			5
+		}}
+	}
+	install_apply(steps, b.runner(), 1) or {
+		assert err.msg() == 'install: cannot start the spoke (launchctl bootstrap) (exit code 5): Bootstrap failed: 5: Input/output error / Try re-running the command as root for richer errors.'
+		assert b.calls.len == 3 + install_retries
+		// a wait that never ends is no error: bootstrap decides (here it works)
+		mut w := &ItRun{
+			codes: []int{len: 2 + install_retries, init: 0}
+		}
+		install_apply(steps, w.runner(), 1)!
+		assert w.calls.len == 3 + install_retries && w.calls.last()[2] == 'bootstrap'
+		assert w.calls.filter(it[2] == 'print').len == install_retries
+		return
+	}
+	assert false, 'bootstrap failure accepted'
 }
 
 fn test_install_run_writes_in_the_home_and_calls_sudo() {
@@ -163,7 +201,7 @@ fn test_install_run_writes_in_the_home_and_calls_sudo() {
 	assert os.read_bytes(prog)! == os.read_bytes(os.executable())!
 	assert os.stat(prog)!.mode & 0o777 == 0o755
 	assert os.is_file(home + '/.spokd/logs/spoke.log')
-	assert r.calls.len == 3
+	assert r.calls.len == 4
 	tmp := r.calls[0][8]
 	assert tmp.starts_with(home + '/.spokd/') && !os.exists(tmp), 'the temporary plist is left'
 	assert os.ls(home + '/.spokd')!.sorted() == ['bin', 'logs']
@@ -225,29 +263,51 @@ fn test_install_hub_plist_text_and_lint() {
 	assert m.len == 8, m.keys().str()
 }
 
-fn test_install_hub_steps_are_two_launchctl_commands_without_sudo() {
+fn test_install_hub_steps_are_three_launchctl_commands_without_sudo() {
 	s := install_hub_steps(501, '/h/Library/LaunchAgents/com.spokd.hub.plist')
 	assert s.map(it.args) == [
 		['/bin/launchctl', 'bootout', 'gui/501/com.spokd.hub'],
+		['/bin/launchctl', 'print', 'gui/501/com.spokd.hub'],
 		['/bin/launchctl', 'bootstrap', 'gui/501', '/h/Library/LaunchAgents/com.spokd.hub.plist'],
 	]
-	assert s.map(it.may_fail) == [true, false]
-	assert s.map(it.retry) == [false, true]
+	assert s.map(it.may_fail) == [true, false, false]
+	assert s.map(it.until_gone) == [false, true, false]
+	assert s.map(it.retry) == [false, false, true]
+	assert s.all(it.quiet)
 	assert !s.any(it.args.contains(install_sudo))
-	// not loaded yet (bootout 3), the old job still leaving (bootstrap 5 twice)
+	// the service ran (bootout 0), still known once (print 0), gone (113), still leaving (bootstrap 5 twice): no error
 	mut r := &ItRun{
-		codes: [3, 5, 5, 0]
+		said:  it_said
+		codes: [0, 0, 113, 5, 5, 0]
 	}
 	install_apply(s, r.runner(), 1)!
-	assert r.calls.len == 4
+	assert r.calls.map(it[1]) == ['bootout', 'print', 'print', 'bootstrap', 'bootstrap', 'bootstrap']
+	// not loaded (bootout 3, print 113 at once), then bootstrap never works: launchctl's message in the error
 	mut b := &ItRun{
-		codes: []int{len: 1 + install_retries, init: 5}
+		said:  it_said
+		codes: []int{len: 2 + install_retries, init: if index == 0 {
+			3
+		} else if index == 1 {
+			113
+		} else {
+			5
+		}}
 	}
 	install_apply(s, b.runner(), 1) or {
-		assert err.msg() == 'install: cannot start the hub service (launchctl bootstrap) (exit code 5)'
+		assert err.msg() == 'install: cannot start the hub service (launchctl bootstrap) (exit code 5): Bootstrap failed: 5: Input/output error / Try re-running the command as root for richer errors.'
+		assert b.calls.len == 2 + install_retries
 		return
 	}
 	assert false, 'bootstrap failure accepted'
+}
+
+fn test_install_failed_without_output_names_only_the_step() {
+	s := InstallStep{
+		what: 'do it'
+	}
+	assert install_failed(s, InstallOut{7, ''}) == 'install: cannot do it (exit code 7)'
+	assert install_failed(s, InstallOut{7, ' \n\n'}) == 'install: cannot do it (exit code 7)'
+	assert install_failed(s, InstallOut{7, 'a\n\n b \n'}) == 'install: cannot do it (exit code 7): a / b'
 }
 
 fn test_install_pid_of_launchctl_print() {
@@ -343,6 +403,7 @@ fn test_install_hub_run_writes_in_the_home_and_calls_launchctl() {
 	assert os.read_bytes(prog)! == os.read_bytes(os.executable())!
 	assert os.is_file(home + '/.spokd/logs/hub.log')
 	assert r.calls == [['/bin/launchctl', 'bootout', 'gui/501/com.spokd.hub'],
+		['/bin/launchctl', 'print', 'gui/501/com.spokd.hub'],
 		['/bin/launchctl', 'bootstrap', 'gui/501', plist]]
 	assert os.ls(home + '/Library/LaunchAgents')! == ['com.spokd.hub.plist']
 	assert os.read_file(plist)!.contains('<key>PATH</key>\n\t\t<string>/usr/bin:/bin:/usr/sbin:/sbin</string>')

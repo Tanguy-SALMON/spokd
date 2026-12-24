@@ -633,3 +633,54 @@ fn relay_test_wait_ready(mut p Pages, want int) {
 		time.sleep(10 * time.millisecond)
 	}
 }
+
+// A spoke with a candle router but no copy (not in candles_copy.macs): the bytes are relayed exactly as before, nothing is read
+// first and nothing is logged (candles.v is never asked). Added for PLAN-CANDLES.md T7.
+fn test_relay_router_without_a_copy_keeps_the_plain_relay() {
+	mut r := relay_test_rig()!
+	defer {
+		r.close()
+	}
+	log := os.join_path(os.temp_dir(), 'spokd-relay-router-${os.getpid()}.log')
+	os.rm(log) or {}
+	mut asked := &RelayTestCount{}
+	router := candle_router_new(log, fn () bool {
+		return false
+	}, fn [mut asked] () ?CopyActive {
+		asked.n++
+		return none
+	})
+	port := relay_test_free_port()
+	hub_addr := '127.0.0.1:${r.hub.addr()!.port()!}'
+	mut spoke := relay_candles_routed(port, fn [hub_addr] () !&Link {
+		return link_dial(hub_addr, relay_test_key)
+	}, router)!
+	defer {
+		spoke.close() or {}
+	}
+	addr := '127.0.0.1:${port}'
+	for path in ['/size/1000', '/close/300000'] {
+		h, n := relay_test_get(addr, path)!
+		dh, dn := relay_test_get(r.direct, path)!
+		assert h == dh
+		assert n == dn
+	}
+	// a kept-alive connection still carries several requests
+	mut c := relay_test_open(addr)!
+	dh, dn := relay_test_get(r.direct, '/size/5000')!
+	for _ in 0 .. 3 {
+		h, n := relay_test_ask(mut c, '/size/5000')!
+		assert h == dh
+		assert n == dn
+	}
+	c.close() or {}
+	assert asked.n == 0
+	assert !os.exists(log)
+}
+
+// RelayTestCount counts calls from a closure.
+@[heap]
+struct RelayTestCount {
+mut:
+	n int
+}

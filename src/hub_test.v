@@ -943,7 +943,7 @@ fn test_hub_candles_pages_and_beacon() {
 		return h.used.len == 4
 	})
 	assert h.view().macs.map(it.places) == [1, 2], 'the hub, and a with its entry'
-	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3, true}, 'asked for on the spoke'
+	assert h.spoke_cfg(PlaceHello{ name: 'a', cores: 8, places: 3 }, false) == SpokeCfg{port, r.cfg.pages_to, 3, true, 0, '', 0}, 'asked for on the spoke'
 	assert h.spoke_cfg(PlaceHello{ name: 'b', cores: 8 }, false).places == 8, 'no entry: its cores'
 	assert ht_ask(port, 'NVDA')! == 'candles NVDA'
 	assert ht_ask(r.cfg.pages_port, 'board')! == 'page board'

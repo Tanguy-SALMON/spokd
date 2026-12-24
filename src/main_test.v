@@ -22,25 +22,28 @@ echo "end \$1" >> "\$TALLY"
 '
 
 // A fake sudo for `spokd install` (DIR = the folder of the test): it records each command and runs none. The copy of the
-// plist keeps it for plutil; it fails when the file sudo.fail exists; the first bootstrap fails, as when the old job is leaving.
+// plist keeps it for plutil; it fails when the file sudo.fail exists; the first print finds the old job (still leaving), the
+// next ones not; the first bootstrap fails with launchctl's message, as when the old job is leaving.
 const mt_fake_sudo = '#!/bin/sh
 echo "\$*" >> DIR/sudo.log
 case "\$1 \$2" in
 "/usr/bin/install -o") [ -e DIR/sudo.fail ] && exit 4; cp "\$8" DIR/installed.plist;;
-"/bin/launchctl bootstrap") [ -e DIR/sudo.boot ] || { : > DIR/sudo.boot; exit 5; };;
+"/bin/launchctl print") [ -e DIR/sudo.gone ] && exit 113; : > DIR/sudo.gone; echo "state = running";;
+"/bin/launchctl bootstrap") [ -e DIR/sudo.boot ] || { : > DIR/sudo.boot; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; };;
 esac
 exit 0
 '
 
 // A fake launchctl for `spokd install hub` (DIR = the folder of the test): it records each command and loads nothing.
-// print: the service runs (a pid) when the file lc.pid exists, else it is not loaded. bootout fails (nothing loaded); the
-// first bootstrap fails, as when the old job is leaving, the next ones keep the plist for plutil.
+// print: the service runs (a pid) when the file lc.pid exists, else it is not loaded. bootout stops it (removes lc.pid), or
+// fails when nothing is loaded; the first bootstrap fails with launchctl's message, as when the old job is leaving, the next
+// ones keep the plist for plutil.
 const mt_fake_launchctl = '#!/bin/sh
 echo "\$*" >> DIR/launchctl.log
 case "\$1" in
 print) [ -e DIR/lc.pid ] || exit 113; printf "%s = {\\n\\tstate = running\\n\\tpid = 4242\\n}\\n" "\$2";;
-bootout) exit 3;;
-bootstrap) [ -e DIR/lc.boot ] || { : > DIR/lc.boot; exit 5; }; cp "\$3" DIR/agent.plist;;
+bootout) [ -e DIR/lc.pid ] || { echo "Boot-out failed: 3: No such process" >&2; exit 3; }; rm DIR/lc.pid;;
+bootstrap) [ -e DIR/lc.boot ] || { : > DIR/lc.boot; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }; cp "\$3" DIR/agent.plist;;
 esac
 exit 0
 '
@@ -472,9 +475,11 @@ fn test_main_install_with_a_fake_sudo() {
 	assert os.read_bytes(home + '/.spokd/key')! == os.read_bytes(hub_home + '/.spokd/key')!
 	installed := home + '/.spokd/bin/spokd'
 	assert os.read_bytes(installed)! == os.read_bytes(prog)!
+	assert !yes.output.contains('Bootstrap failed') && !yes.output.contains('state = running'), 'launchctl shown'
 	sudo := os.read_lines(r.dir + '/sudo.log')!
-	assert sudo.len == 4 && sudo[0].starts_with('/usr/bin/install -o root -g wheel -m 644 ${home}/.spokd/')
+	assert sudo.len == 6 && sudo[0].starts_with('/usr/bin/install -o root -g wheel -m 644 ${home}/.spokd/')
 	assert sudo[1..] == ['/bin/launchctl bootout system/com.spokd.spoke',
+		'/bin/launchctl print system/com.spokd.spoke', '/bin/launchctl print system/com.spokd.spoke',
 		'/bin/launchctl bootstrap system /Library/LaunchDaemons/com.spokd.spoke.plist',
 		'/bin/launchctl bootstrap system /Library/LaunchDaemons/com.spokd.spoke.plist']
 	lint := os.exec(['/usr/bin/plutil', '-lint', r.dir + '/installed.plist'])
@@ -524,8 +529,10 @@ fn test_main_install_hub_with_a_fake_launchctl() {
 	assert os.read_bytes(installed)! == os.read_bytes(prog)!
 	assert out.contains('log: ${home}/.spokd/logs/hub.log') && os.is_file(home + '/.spokd/logs/hub.log')
 	assert out.contains('to remove it: launchctl bootout gui/${uid}/com.spokd.hub; rm ${agent}')
+	assert !out.contains('Bootstrap failed') && !out.contains('Boot-out failed'), 'launchctl shown'
 	assert os.read_lines(r.dir + '/launchctl.log')! == [
 		'bootout gui/${uid}/com.spokd.hub',
+		'print gui/${uid}/com.spokd.hub',
 		'bootstrap gui/${uid} ${agent}',
 		'bootstrap gui/${uid} ${agent}',
 	]
@@ -558,8 +565,10 @@ fn test_main_install_hub_with_a_fake_launchctl() {
 	assert os.read_lines(r.dir + '/launchctl.log')![n + 1..] == [
 		'print gui/${uid}/com.spokd.hub',
 		'bootout gui/${uid}/com.spokd.hub',
+		'print gui/${uid}/com.spokd.hub',
 		'bootstrap gui/${uid} ${agent}',
 	]
+	assert !os.exists(r.dir + '/lc.pid'), 'the service was not stopped'
 	assert os.ls(home + '/.spokd/bin')! == ['spokd'] && os.ls(home + '/Library/LaunchAgents')! == ['com.spokd.hub.plist']
 	hub.signal_term()
 	hub.wait()

@@ -3,7 +3,8 @@
 // (Backtestd asks the hub on 127.0.0.1, the request reaches the Backtestd of the Mac with the fewest requests in progress).
 // Event `bytes`: data = raw bytes of one read; empty data = that side has finished sending (a half close, like shutdown(write)).
 // Every connection has its own Link, so there is no mixing of requests; nothing is parsed, so nothing is changed.
-// Where it is wired: spoke.v (relay_candles, relay_page) and hub.v (Pages, relay_pipe on the hub side of a candles Link).
+// Where it is wired: spoke.v (relay_candles_routed, relay_page) and hub.v (Pages, relay_pipe on the hub side of a candles Link).
+// On a spoke with a copy of Candlesourcd, relay_candle_conn gives the connection to the candle router (candles.v) instead.
 // Tests: src/relay_test.v.
 module main
 
@@ -50,9 +51,17 @@ fn relay_up(mut c net.TcpConn, mut l Link, done chan bool) {
 	done <- true
 }
 
+// RelayTee keeps a copy of the first `max` bytes the other side sends (candles.v shadow mode compares the hub's answer);
+// max 0 = no copy. The bytes to the client are not changed.
+struct RelayTee {
+	max int
+mut:
+	got []u8
+}
+
 // relay_down copies the Link to the connection until the empty message arrives (then the connection is half closed: the client
 // sees the end of the answer) or until something fails (then everything is cut). Returns true when it ended cleanly.
-fn relay_down(mut c net.TcpConn, mut l Link) bool {
+fn relay_down(mut c net.TcpConn, mut l Link, mut tee RelayTee) bool {
 	for {
 		m := l.next(0) or {
 			relay_cut(mut c, mut l)
@@ -69,17 +78,21 @@ fn relay_down(mut c net.TcpConn, mut l Link) bool {
 			relay_cut(mut c, mut l)
 			return false
 		}
+		if tee.got.len < tee.max {
+			tee.got << m.data[..int_min(tee.max - tee.got.len, m.data.len)]
+		}
 	}
 	return false
 }
 
-// relay_run is relay_pipe; `down_over` = the other side has already said it has finished (its empty message was read).
-fn relay_run(mut c net.TcpConn, mut l Link, down_over bool) {
+// relay_run is relay_pipe; `down_over` = the other side has already said it has finished (its empty message was read);
+// `tee` gets a copy of what the other side sends (RelayTee).
+fn relay_run(mut c net.TcpConn, mut l Link, down_over bool, mut tee RelayTee) {
 	c.set_read_timeout(time.infinite)
 	done := chan bool{cap: 1}
 	up := spawn relay_up(mut c, mut l, done)
 	if !down_over {
-		relay_down(mut c, mut l)
+		relay_down(mut c, mut l, mut tee)
 	}
 	// The other side is finished: the client normally closes at once; if not, it is cut after the grace time.
 	select {
@@ -98,11 +111,20 @@ fn relay_run(mut c net.TcpConn, mut l Link, down_over bool) {
 // relay_pipe passes bytes both ways between c and l (event `bytes`; empty data = that side has finished) and returns when both
 // sides have finished or one is cut. The connection and the Link are closed when it returns: one pair is for one request.
 pub fn relay_pipe(mut c net.TcpConn, mut l Link) {
-	relay_run(mut c, mut l, false)
+	mut no_tee := RelayTee{}
+	relay_run(mut c, mut l, false, mut no_tee)
 }
 
-// relay_candle_conn serves one connection of a program on a spoke: one new Link to the hub, then relay_pipe.
-fn relay_candle_conn(mut c net.TcpConn, dial fn () !&Link) {
+// relay_candle_conn serves one connection of a program on a spoke: when this Mac has a copy of Candlesourcd (router r not nil
+// and the Mac listed), the router decides (candles.v); otherwise one new Link to the hub, then relay_pipe, as before.
+fn relay_candle_conn(mut c net.TcpConn, dial fn () !&Link, r &CandleRouter) {
+	if !isnil(r) {
+		mut rr := unsafe { r }
+		if rr.is_listed() {
+			rr.serve(mut c, dial)
+			return
+		}
+	}
 	mut l := dial() or {
 		c.close() or {}
 		return
@@ -121,9 +143,14 @@ fn relay_accept_loop(mut ln net.TcpListener, serve fn (mut c net.TcpConn)) {
 // relay_candles (spoke): listens on 127.0.0.1:port; each connection gets its own Link from `dial` (the `candles` Link to the hub)
 // and is piped through it. When the hub cannot be reached the connection is closed at once. Close the listener to stop.
 pub fn relay_candles(port int, dial fn () !&Link) !&net.TcpListener {
+	return relay_candles_routed(port, dial, unsafe { nil })
+}
+
+// relay_candles_routed is relay_candles with the candle router r of a spoke that may have a copy (candles.v); r nil = none.
+fn relay_candles_routed(port int, dial fn () !&Link, r &CandleRouter) !&net.TcpListener {
 	mut ln := net.listen_tcp(.ip, '127.0.0.1:${port}')!
-	spawn relay_accept_loop(mut ln, fn [dial] (mut c net.TcpConn) {
-		relay_candle_conn(mut c, dial)
+	spawn relay_accept_loop(mut ln, fn [dial, r] (mut c net.TcpConn) {
+		relay_candle_conn(mut c, dial, r)
 	})
 	return ln
 }
@@ -250,7 +277,8 @@ fn relay_page_serve(mut l Link, first Msg, to string) {
 	} else {
 		net.shutdown(c.sock.handle, how: .write)
 	}
-	relay_run(mut c, mut l, first.data.len == 0)
+	mut no_tee := RelayTee{}
+	relay_run(mut c, mut l, first.data.len == 0, mut no_tee)
 }
 
 // relay_page_slot is one of the ready Links: dial, wait for the first bytes, start the replacement slot at once, then serve.

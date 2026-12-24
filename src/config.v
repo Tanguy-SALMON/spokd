@@ -33,7 +33,24 @@ pub:
 	pages_to     string
 	places       map[string]int
 	kinds        map[string]Kind
-	serve        Kind // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
+	serve        Kind        // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
+	candles_copy CandlesCopy // a copy of Candlesourcd on some spokes (copy.v); root empty = none
+}
+
+// CandlesCopy: the optional top-level "candles_copy" (PLAN-CANDLES.md, T3). The hub runs `build` (in the root of the app) once a day
+// at `at`, or when no snapshot exists; it publishes root/snap/<id>/ and root/latest (tools/candles_snapshot.sh). The spokes named in
+// `macs` get it (copy.v) and start it on `port`; a candle request goes there instead of to the hub when the rule of candles.v passes
+// (`mode` "local"), or is only compared ("shadow"). Absent: root is empty and nothing of it runs.
+pub struct CandlesCopy {
+pub:
+	build       string   // command on the hub that makes a snapshot
+	root        string   // absolute folder of the snapshots on the hub (snap/<id>/, latest)
+	macs        []string // the spokes that get a copy; any other gets nothing
+	port        int      // on a spoke: where its Candlesourcd copy listens
+	settle_s    int      // a range must have ended this long before the snapshot to be answered by the copy
+	at          string   // HH:MM, hub local time: the daily snapshot
+	mode        string   // "shadow" (answer from the hub, compare) or "local" (answer from the copy when the rule passes)
+	max_body_mb int      // largest local answer the router buffers, in MB
 }
 
 const config_default_hub_port = 8140 // spokd hub: where the spokes connect (TCP)
@@ -44,7 +61,15 @@ const config_default_pages_port = 18103 // on the hub: the relay of page request
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
 
 const config_top_fields = ['hub_port', 'find_port', 'candles_port', 'candles_to', 'pages_port',
-	'pages_to', 'places', 'kinds', 'serve']! // the only fields of the file
+	'pages_to', 'places', 'kinds', 'serve', 'candles_copy']! // the only fields of the file
+const config_copy_fields = ['build', 'root', 'macs', 'port', 'settle_s', 'at', 'mode', 'max_body_mb']! // the only fields of "candles_copy"
+const config_copy_required = ['build', 'root', 'macs']! // they have no default
+const config_copy_default_port = 18124 // on a spoke: the Candlesourcd copy
+const config_copy_default_settle_s = 3600 // PLAN-CANDLES.md D-3
+const config_copy_default_at = '05:15' // after the US close (04:00 ICT) and the 04:10 summaries
+const config_copy_default_mode = 'shadow' // "local" only after the shadow check passes (PLAN-CANDLES.md T10-T12)
+const config_copy_default_max_body_mb = 16 // a page of 20000 rows is about 2-4 MB
+const config_copy_taken_ports = [8120, 8103]! // Candlesourcd's own ports (the hub's, and m1's own instance)
 const config_serve_fields = ['build', 'needs', 'run']! // the only fields of "serve", each with its meaning in a kind
 const config_kind_fields = ['list', 'build', 'dir', 'run', 'env', 'needs', 'results', 'after']! // the only fields of a kind
 const config_kind_required = ['run', 'needs', 'results']! // a job cannot run without them; the others may be left out (= none)
@@ -87,18 +112,110 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 	if sv := m['serve'] {
 		serve = config_serve(config_object(sv, 'serve')!)!
 	}
+	candles_port := config_port(m, 'candles_port', config_default_candles_port)!
+	pages_to := config_str(m, 'pages_to', config_default_pages_to)!
+	mut cc := CandlesCopy{}
+	if cv := m['candles_copy'] {
+		cc = config_copy(config_object(cv, 'candles_copy')!, [candles_port,
+			pages_to.all_after_last(':').int()])!
+	}
 	return Config{
 		root:         root
 		hub_port:     config_port(m, 'hub_port', config_default_hub_port)!
 		find_port:    config_port(m, 'find_port', config_default_find_port)!
-		candles_port: config_port(m, 'candles_port', config_default_candles_port)!
+		candles_port: candles_port
 		candles_to:   config_str(m, 'candles_to', config_default_candles_to)!
 		pages_port:   config_port(m, 'pages_port', config_default_pages_port)!
-		pages_to:     config_str(m, 'pages_to', config_default_pages_to)!
+		pages_to:     pages_to
 		places:       places
 		kinds:        kinds
 		serve:        serve
+		candles_copy: cc
 	}
+}
+
+// config_copy: the optional top-level "candles_copy". build, root and macs are required, the others have defaults. `taken` = the
+// ports a spoke already uses (candles_port, the port of pages_to): the port of the copy must differ from them and from Candlesourcd's.
+fn config_copy(m map[string]json2.Any, taken []int) !CandlesCopy {
+	at := 'candles_copy'
+	config_check_fields(m, config_copy_fields[..], at)!
+	for req in config_copy_required {
+		if req !in m {
+			return error('missing field "${at}.${req}"')
+		}
+	}
+	c := CandlesCopy{
+		build:       config_str(m, 'build', '')!
+		root:        config_str(m, 'root', '')!
+		macs:        config_strings(m['macs'] or { json2.null }, '${at}.macs')!
+		port:        config_port(m, 'port', config_copy_default_port) or {
+			return error('"${at}.port": ${err.msg()}')
+		}
+		settle_s:    config_int(m['settle_s'] or { json2.Any(config_copy_default_settle_s) },
+			'${at}.settle_s')!
+		at:          config_str(m, 'at', config_copy_default_at)!
+		mode:        config_str(m, 'mode', config_copy_default_mode)!
+		max_body_mb: config_int(m['max_body_mb'] or { json2.Any(config_copy_default_max_body_mb) },
+			'${at}.max_body_mb')!
+	}
+	config_copy_check(c, taken)!
+	return c
+}
+
+// config_copy_check: the values of "candles_copy" that have the right type but cannot work.
+fn config_copy_check(c CandlesCopy, taken []int) ! {
+	at := 'candles_copy'
+	if c.build.trim_space() == '' {
+		return error('"${at}.build" is empty')
+	}
+	if !c.root.starts_with('/') {
+		return error('"${at}.root" must be an absolute path')
+	}
+	if c.port in config_copy_taken_ports || c.port in taken {
+		return error('"${at}.port" ${c.port} is already used (Candlesourcd 8120 and 8103, candles_port, pages_to)')
+	}
+	if c.settle_s < 60 {
+		return error('"${at}.settle_s" must be at least 60')
+	}
+	if !config_hhmm_ok(c.at) {
+		return error('"${at}.at" must be a time HH:MM, 00:00 to 23:59')
+	}
+	if c.mode !in ['shadow', 'local'] {
+		return error('"${at}.mode" must be "shadow" or "local"')
+	}
+	if c.max_body_mb < 1 || c.max_body_mb > 1024 {
+		return error('"${at}.max_body_mb" must be from 1 to 1024')
+	}
+	config_copy_macs(c.macs)!
+}
+
+// config_copy_macs: the spokes of "candles_copy": at least one, each a name a spoke can have (not empty, not `hub`: the hub has its
+// own Candlesourcd; no space, tab, newline or slash), none twice.
+fn config_copy_macs(macs []string) ! {
+	if macs.len == 0 {
+		return error('"candles_copy.macs" names no spoke')
+	}
+	for i, n in macs {
+		if n == '' || n == jobs_hub_name || n.contains_any(' \t\n/') {
+			return error('"candles_copy.macs[${i}]" is not the name of a spoke: "${n}"')
+		}
+		if n in macs[..i] {
+			return error('"candles_copy.macs" names ${n} twice')
+		}
+	}
+}
+
+// config_hhmm_ok: whether `s` is a time HH:MM (two digits each, 00:00 to 23:59).
+fn config_hhmm_ok(s string) bool {
+	if s.len != 5 || s[2] != `:` {
+		return false
+	}
+	for i in [0, 1, 3, 4] {
+		if !s[i].is_digit() {
+			return false
+		}
+	}
+	return s[..2].int() < 24 && s[3..].int() < 60
 }
 
 // config_serve: the optional top-level "serve", the one program every spoke keeps running (serve.v). Its fields mean what they

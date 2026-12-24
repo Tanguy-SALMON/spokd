@@ -1,7 +1,7 @@
 // spoke.v: the life of one Mac that lends its processor (PLAN.md, "spoke.v"; SPOKD.md sections 2 to 4).
 // It finds the hub, keeps ONE `live` connection to it, says `alive` every second (also without work), and comes back by
 // itself after a cut. The work itself is in place.v (one connection per place), the candles and the pages in relay.v.
-// The program it keeps running for the pages, and when its page slots are open: serve.v.
+// The program it keeps running for the pages, and when its page slots are open: serve.v. Its copy of Candlesourcd: copy.v.
 // One connection is one round: find, dial, `hello`, the `config` of the hub, new places, `alive` until the cut, then
 // everything of that round is closed and the next round starts 1 s later. The places have no heartbeat of their own, so they
 // never outlive their round.
@@ -45,6 +45,10 @@ pub:
 	pages_to     string // the address of the program it serves (its own Backtestd); '' = no pages
 	places       int    // how many jobs at once
 	serve        bool   // the hub has a program for it to keep running (serve.v); pages only then, once it answers
+	// a copy of Candlesourcd on this Mac (copy.v, spokd.json "candles_copy"): its usual port, 0 = this Mac gets none
+	copy_port        int
+	copy_mode        string // "shadow" or "local" (the router, candles.v)
+	copy_max_body_mb int    // largest local answer the router buffers
 }
 
 // SpokeAlive is the body of `alive` from a spoke.
@@ -75,6 +79,7 @@ mut:
 	pagel        []&Link // `page` Links of this round, closed with it or when the program it serves stops
 	pages        int     // the set of page slots that may dial (serve_pages); 0 = none
 	pages_seq    int     // the last set given out
+	copy         &CopyLocal = unsafe { nil } // the copy of Candlesourcd (copy.v); it outlives the rounds
 }
 
 // spoke_run lends this Mac to the hub until `stop` gets a value or is closed; it returns when its programs are stopped and
@@ -92,6 +97,7 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 		logs:   os.join_path(base, 'logs', folder)
 		places: places
 	}
+	s.copy = copy_local_new(name, s.logs)
 	awake := spoke_keep_awake(name) // before any socket is opened: a child inherits the open sockets
 	proc_guard_update(0) // same reason
 	os.rmdir_all(s.tmp) or {} // left by a crash; absent is the normal case
@@ -106,6 +112,7 @@ pub fn spoke_run(name string, find fn () !string, key []u8, root string, places 
 	if !isnil(s.candles) {
 		s.candles.close() or {}
 	}
+	s.copy.finish() // kept through lost hubs (D-5), stopped with spokd
 	os.rmdir_all(s.tmp) or {}
 	if mut a := awake {
 		a.signal_kill() // still ours: not reaped before, so its number was not given to another program
@@ -211,6 +218,12 @@ fn (mut s Spoke) turn(find fn () !string, stop chan bool) !bool {
 	mut served := []thread{}
 	if cfg.serve {
 		served << spawn s.serve_loop(round, cfg.pages_to, mut p)
+	}
+	if !isnil(s.copy) {
+		s.copy.configure(cfg)
+		if cfg.copy_port > 0 {
+			served << spawn s.copy_loop(round)
+		}
 	}
 	eprintln('spoke ${s.name}: connected to ${addr}')
 	s.said = ''
@@ -362,7 +375,8 @@ fn (mut s Spoke) page_set(round int, set int) ! {
 }
 
 // open_candles listens on the candle port of this Mac; the one of an earlier round stays open when it is the same, else it
-// is closed. A request that comes while there is no hub is closed at once.
+// is closed. A request that comes while there is no hub is closed at once. When the hub gives this Mac a copy of Candlesourcd
+// (copy.v), the candle router (candles.v) answers settled ranges from it; otherwise the bytes are relayed as they are.
 fn (mut s Spoke) open_candles(port int) ! {
 	if port == s.candles_port {
 		return
@@ -375,12 +389,20 @@ fn (mut s Spoke) open_candles(port int) ! {
 	if port == 0 {
 		return
 	}
-	s.candles = relay_candles(port, fn [mut s] () !&Link {
+	router := candle_router_new(os.join_path(s.logs, candles_log_name), fn [mut s] () bool {
+		return !isnil(s.copy) && s.copy.listed()
+	}, fn [mut s] () ?CopyActive {
+		if isnil(s.copy) {
+			return none
+		}
+		return s.copy.active()
+	})
+	s.candles = relay_candles_routed(port, fn [mut s] () !&Link {
 		s.mu.lock()
 		round := s.round
 		s.mu.unlock()
 		return s.dial('candles', round)
-	}) or { return error('candle port ${port}: ${err.msg()}') }
+	}, router) or { return error('candle port ${port}: ${err.msg()}') }
 	s.candles_port = port
 	// the programs of the jobs must not inherit it: one that outlives a killed spoke would keep the port busy
 	C.fcntl(s.candles.sock.handle, C.F_SETFD, C.FD_CLOEXEC)

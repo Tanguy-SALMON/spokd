@@ -177,6 +177,7 @@ mut:
 	serves   map[string]&Link // the `serve` connection of each Mac (serve.v)
 	serve_at string           // the last body of `serve` sent, '' = none yet
 	serve_fs []FileRef        // its files: the only ones a `want` of a `serve` connection gets
+	copies   HubCopy          // the copy of Candlesourcd sent to some spokes (copy.v)
 }
 
 // hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
@@ -356,6 +357,7 @@ fn (mut h Hub) beat() {
 		h.forget_asks()
 		h.look_release()
 		h.serve_look()
+		h.copy_tick()
 		h.save()
 	}
 }
@@ -743,6 +745,7 @@ fn (mut h Hub) talk(mut l Link, id int, own bool, local bool) !bool {
 		'page' { return h.offer(l, hello.name) }
 		'candles' { h.candles(mut l)! }
 		'serve' { h.serve_conn(mut l, hello.name, own)! }
+		'copy' { h.copy_conn(mut l, hello.name, own)! }
 		else { return error('unknown use "${hello.use}"') }
 	}
 	return false
@@ -909,11 +912,16 @@ fn (h &Hub) spoke_cfg(hello PlaceHello, own bool) SpokeCfg {
 		}
 	}
 	serve := h.cfg.serve.run != ''
+	cc := h.cfg.candles_copy
+	listed := cc.root != '' && hello.name in cc.macs // copy.v: only the listed spokes get a copy
 	return SpokeCfg{
-		candles_port: h.cfg.candles_port
-		pages_to:     if serve { h.cfg.pages_to } else { '' }
-		places:       places
-		serve:        serve
+		candles_port:     h.cfg.candles_port
+		pages_to:         if serve { h.cfg.pages_to } else { '' }
+		places:           places
+		serve:            serve
+		copy_port:        if listed { cc.port } else { 0 }
+		copy_mode:        if listed { cc.mode } else { '' }
+		copy_max_body_mb: if listed { cc.max_body_mb } else { 0 }
 	}
 }
 
@@ -968,6 +976,9 @@ fn (mut h Hub) lost(mut m HubMac, why string) {
 	mut links := [m.link]
 	if sl := h.serves[m.name] {
 		links << sl
+	}
+	if cl := h.copies.links[m.name] {
+		links << cl
 	}
 	for mut s in h.places {
 		if s.mac == m.name {

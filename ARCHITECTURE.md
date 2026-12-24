@@ -36,10 +36,12 @@ mindmap
     Connections
       beacon UDP 8141 every 2 s
       hub TCP 8140, spokes dial in
+      candle router on a listed spoke, local copy 18124
       kinds of link
         live, config and alive every second
         place, one per job slot
         candles, relay to Candlesourcd
+        copy, daily Candlesourcd snapshot to listed spokes
         page, relay to a Backtestd API
         user, the command line on the hub
     Security
@@ -92,18 +94,20 @@ flowchart LR
   subgraph SP["Each spoke: spokd spoke"]
     SPOKE["spoke<br/>places = jobs at once"]
     CREL["candle relay<br/>127.0.0.1:18122"]
+    LCS["candle copy, listed spokes only<br/>127.0.0.1:18124"]
     JOB["job program<br/>backtestd-lbsave"]
     PREL["page links, 4 ready"]
     BT2["Backtestd API 127.0.0.1:8102<br/>not started by Spokd"]
   end
   HUB -- "beacon UDP to 255.255.255.255:8141 every 2 s" --> SPOKE
-  SPOKE -- "live, place, candles, page links to 8140" --> HUB
+  SPOKE -- "live, place, candles, page, copy links to 8140" --> HUB
   CLI -- "user link, 127.0.0.1 only" --> HUB
   OWN -- "live and place links" --> HUB
   OWN -- "jobs use 8120 directly" --> CS
   HUB -- "candles link piped" --> CS
   JOB -- "CANDLESOURCD_URL" --> CREL
   CREL -- "candles link" --> HUB
+  CREL -.->|"settled ranges, router rule"| LCS
   PAGES -- "a ready page link" --> PREL
   PREL --> BT2
   HUB --- STATE
@@ -118,6 +122,7 @@ Ports and where they are set (`src/config.v`, all can be changed in `spokd.json`
 | 8140 TCP | `hub_port` | hub, 0.0.0.0 | every link of the spokes; commands only from 127.0.0.1 |
 | 8141 UDP | `find_port` | spoke, while it searches | the hub's signed beacon, sent to 255.255.255.255 and 127.0.0.1 |
 | 18122 TCP | `candles_port` | spoke, 127.0.0.1 | the job program asks candles here; bytes go to the hub, then to `candles_to` |
+| 18124 TCP | `candles_copy.port` | Candlesourcd copy on a spoke in `candles_copy.macs`, 127.0.0.1 | the read-only candle copy (copy.v); the router (candles.v) asks it for settled ranges. While a new copy replaces the old one it listens on another free port |
 | 127.0.0.1:8120 | `candles_to` | Candlesourcd on the hub | the hub's own jobs have `127.0.0.1:18122` in their environment replaced by this |
 | 18103 TCP | `pages_port` | hub, 127.0.0.1 | page requests, passed to the Mac with the fewest in progress (not used by Backtestd yet) |
 | 127.0.0.1:8102 | `pages_to` | the Backtestd API of a spoke | where a spoke's page links end |
@@ -214,7 +219,9 @@ flowchart TD
 | `src/link.v` | one TCP connection: key handshake, signed frames, timeouts (5 s handshake, 10 s stall, 30 s write) |
 | `src/pair.v` | pairing: the 6-digit code of the hub (10 tries, one Mac), the exchange that gives the key to a new Mac |
 | `src/frame.v` | the signed message: length, HMAC-SHA256 (CommonCrypto), head JSON, data; 8 MB at most |
-| `src/relay.v` | byte relays: candles (spoke 127.0.0.1:port to hub to Candlesourcd), pages (hub 127.0.0.1:port to the Backtestd API of the Mac with the fewest requests in progress) |
+| `src/relay.v` | byte relays: candles (spoke 127.0.0.1:port to hub to Candlesourcd; on a spoke with a candle copy the connection goes to the router of `candles.v` first), pages (hub 127.0.0.1:port to the Backtestd API of the Mac with the fewest requests in progress) |
+| `src/copy.v` | the `copy` link: the hub builds the daily Candlesourcd snapshot (`candles_copy.build`) and sends it to the spokes in `candles_copy.macs` only; the spoke receives it by sha256, checks it, clones it, starts it on 127.0.0.1 (18124) with a whitelist environment, probes it, swaps it in, restarts it after 5 s, keeps it when the hub is lost |
+| `src/candles.v` | the candle router of a listed spoke: reads the request head, checks R1-R4, asks the local copy, checks L1-L6, answers locally (`X-Spokd-Candles: local <id>`) or passes the bytes to the hub; shadow mode compares; one log line per request (PLAN-CANDLES.md section 3) |
 | `src/files.v` | sha256 lists with a cache (`.spokd-sha.json`), missing files, 1 MB pieces, safe paths, checked install |
 | `src/proc.v` | runs one shell program in its own process group, log file, last line, reason of a failure (the panic or error line), stop (TERM, KILL after 2 s), guard |
 | `src/config.v` | reads `spokd.json` (ports, places, kinds), `{id}` and `{dir}`, the key file `~/.spokd/key` |
@@ -225,6 +232,7 @@ flowchart TD
 | `src/*_test.v` | one test file per source file (`tools/test.sh`); `main_test.v` runs the real program with a fake sudo and launchctl |
 | `install.sh` | the one-line installer of a spoke (section 5) |
 | `tools/build.sh`, `tools/test.sh`, `tools/release.sh` | build with clang, test with clang, publish the `dist` branch (section 5) |
+| `tools/candles_snapshot.sh` | the hub's snapshot of Candlesourcd: health gate, read-only `VACUUM INTO`, checks, `manifest.json`, publish `snap/<id>/` and `latest` under the copy root (run by copy.v) |
 
 ## 7. The configuration, spokd.json
 
@@ -267,6 +275,7 @@ Main Mac (hub):
 | `~/.spokd/hub/tmp/` | results arriving from spokes, before the check |
 | `~/.spokd/logs/hub/` | one log per job run by the hub's own places, `<id>-<attempt>.log` |
 | `~/.spokd/tmp/hub/` | temporary folder of the hub's own spoke |
+| `candles_copy.root` (the script's default `~/.spokd/candles-hub/`) | the published candle snapshots `snap/<id>/` (last 2) and `latest`; build output in `~/.spokd/hub/logs/candles-build.out`, `.err` |
 
 Spoke:
 
@@ -277,6 +286,8 @@ Spoke:
 | `~/.spokd/work/` | the root of the work: the received program, inputs and results |
 | `~/.spokd/tmp/<name>/` | files arriving, emptied at start and end |
 | `~/.spokd/logs/<name>/` | one log per job, `<id>-<attempt>.log` |
+| `~/.spokd/candles/` | spokes in `candles_copy.macs` only: `incoming/<id>/` (received snapshot, never changed), `run/<id>/` (the clone the copy runs in), `part/` (pieces on their way); deleted when the Mac is no longer listed |
+| `~/.spokd/logs/<name>/candles.log`, `candles-router.log` | `candles.log`: the copy's own output. `candles-router.log`: one line per candle request (`local`, `hub <check>`, `shadow same/diff/skip`), renamed to `.1` beyond 32 MB |
 | `~/.spokd/logs/spoke.log` | the spoke's own output under launchd |
 | `/Library/LaunchDaemons/com.spokd.spoke.plist` | starts `spokd spoke` as the user, RunAtLoad, KeepAlive |
 
