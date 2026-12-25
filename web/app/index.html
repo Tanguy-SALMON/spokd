@@ -13,6 +13,9 @@
 <title>Spokd</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="down.css">
+<script src="dist.js" defer></script>
+<script src="down.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body class="nostate">
@@ -35,6 +38,10 @@
   <span class="mock-tag" id="mock-tag" hidden>Mock data</span>
   <div class="seg" id="scenarios" role="radiogroup" aria-label="Mock scenario" hidden></div>
   <span class="grow"></span>
+  <div class="seg" id="layout" role="radiogroup" aria-label="Layout">
+    <button type="button" role="radio" data-layout="down">Down</button>
+    <button type="button" role="radio" data-layout="across">Across</button>
+  </div>
   <a class="hdr-link" href="/log.txt" title="Events of the hub as plain text (for an agent: /llms.txt)">Log</a>
   <span class="chip live-chip" id="live" data-state="wait" role="status"><i class="dot" aria-hidden="true"></i><span id="live-text">Connecting</span></span>
   <button type="button" class="btn danger" id="stop-btn"></button>
@@ -64,7 +71,7 @@
       <div class="card queue" id="queue"></div>
     </div>
     <div class="col col-sched">
-      <div class="col-h"><h2><span class="step" aria-hidden="true">2</span>Hub decides</h2><span class="col-note">priority, then the rules</span></div>
+      <div class="col-h"><h2><span class="step" aria-hidden="true">2</span><span id="sched-title">Hub decides</span></h2><span class="col-note">priority, then the rules</span></div>
       <div class="card sched" id="sched"></div>
     </div>
     <div class="col col-macs">

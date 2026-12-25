@@ -646,3 +646,52 @@ fn test_web_stop_and_a_closing_hub() {
 	assert closing == 503
 	r.finish()
 }
+
+fn test_web_new_files_jobs_and_runtimes() {
+	mut r := wt_rig('jobs', [])!
+	p := r.port
+	for path, ctype in {
+		'/jobs':     'text/html; charset=utf-8'
+		'/jobs.js':  'text/javascript; charset=utf-8'
+		'/down.js':  'text/javascript; charset=utf-8'
+		'/down.css': 'text/css; charset=utf-8'
+		'/dist.js':  'text/javascript; charset=utf-8'
+	} {
+		status, head, _ := wt_raw(p, wt_get(p, path))!
+		assert status == 200, path
+		assert head.contains('\r\nContent-Type: ${ctype}\r\n'), path
+		assert head.contains("\r\nContent-Security-Policy: default-src 'none'"), path
+	}
+	_, _, empty := wt_raw(p, wt_get(p, '/api/runtimes?kind=jobs'))!
+	assert empty.contains('"kind":"jobs","n":0,"samples":[],"last":null'), empty
+	r.hub.run_kind('jobs', [])!
+	mut h := r.hub
+	assert wt_wait(10, fn [mut h] () bool {
+		return h.web_runtimes('').body.contains('"n":2')
+	})
+	status, _, body := wt_raw(p, wt_get(p, '/api/jobs?state=done&limit=1&offset=1'))!
+	assert status == 200
+	m := wt_json(body)
+	assert m['total']!.int() == 2 && m['offset']!.int() == 1
+	list := m['jobs']!.as_array()
+	assert list.len == 1
+	job := list[0].as_map()
+	assert job.keys() == ['id', 'kind', 'mac', 'label', 'seconds', 'finished', 'why', 'log']
+	assert job['mac']!.str() == 'hub' && job['seconds']!.f64() > 0 && job['finished']!.f64() > 0
+	assert job['log']!.bool()
+	_, _, one := wt_raw(p, wt_get(p, '/api/jobs?q=A2'))!
+	assert wt_json(one)['total']!.int() == 1, one
+	_, _, rt := wt_raw(p, wt_get(p, '/api/runtimes?kind=jobs&mac=hub'))!
+	v := wt_json(rt)
+	assert v['n']!.int() == 2 && v['samples']!.as_array().len == 2
+	assert v['last']!.as_map()['mac']!.str() == 'hub'
+	assert 'bad' in v['kinds']!.as_array().map(it.str())
+	_, _, nobody := wt_raw(p, wt_get(p, '/api/runtimes?kind=jobs&mac=zz'))!
+	assert nobody.contains('"n":0'), nobody
+	for path in ['/api/jobs?state=x', '/api/jobs?limit=0', '/api/jobs?limit=501', '/api/jobs?z=1',
+		'/api/runtimes?z=1'] {
+		code, _, _ := wt_raw(p, wt_get(p, path))!
+		assert code == 400, path
+	}
+	r.finish()
+}

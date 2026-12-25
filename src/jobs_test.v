@@ -395,3 +395,37 @@ fn test_first_jobs_go_before_the_rest() {
 	old := jobs_load(path)!
 	assert old.all.len == 1 && !old.all[0].first && (old.peek(false) or { panic('none') }).id == 'a'
 }
+
+fn test_runs_are_capped_saved_and_an_older_list_loads() {
+	mut j := Jobs{}
+	for i in 0 .. jobs_runs_max + 3 {
+		j.add('k', ['j${i}'])
+		t := j.take('m1', false, 1) or { panic('nothing') }
+		assert j.finished(t.id, t.att, true, '', 2, false)
+		j.note_end(t.id, t.mac, 2, f64(i + 10))
+	}
+	assert j.runs.len == jobs_runs_max
+	assert j.runs[0].id == 'j3'
+	// a failure on a spoke goes back: not an end; on the hub it is one, but no run
+	j.add('k', ['x'])
+	mut t := j.take('m1', false, 1) or { panic('nothing') }
+	j.finished('x', t.att, false, 'no', 1, false)
+	j.note_end('x', 'm1', 1, 5)
+	assert j.all.last().ended == 0
+	t = j.take('hub', true, 1) or { panic('nothing') }
+	j.finished('x', t.att, false, 'no', 1, true)
+	j.note_end('x', 'hub', 1, 6)
+	assert j.all.last().ran == 'hub' && j.all.last().ended == 6
+	assert j.runs.len == jobs_runs_max
+	path := os.join_path(os.temp_dir(), 'spokd-runs-${os.getpid()}.json')
+	defer {
+		os.rm(path) or {}
+	}
+	j.save(path)!
+	back := jobs_load(path)!
+	assert back.runs == j.runs
+	assert back.all[0].ran == 'm1' && back.all[0].seconds == 2
+	os.write_file(path, '{"all":[{"id":"a","kind":"k","state":"done"}],"usual":{"a":3}}')!
+	old := jobs_load(path)!
+	assert old.runs.len == 0 && old.all[0].ended == 0
+}

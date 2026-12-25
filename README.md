@@ -134,6 +134,7 @@ A Mac has one of the two installs, never both.
 An optional page, served by the hub itself, to watch the work (queue, scheduler, Macs) and steer it: stop, run a kind, retry the
 failed jobs, pause a Mac, change the priority. The contract is [web/CONTRACT.md](web/CONTRACT.md); the page is `web/app/`
 (plain HTML, CSS and JS, embedded in the program); the server is `src/web.v` and `src/web_state.v`.
+`/jobs` lists the jobs by state and shows run times per kind (`/api/jobs`, `/api/runtimes`, `src/web_jobs.v`, contract section 11).
 
 - Turn it on with `"web_port": 8150` in `spokd.json` (absent or `0` = off), then `spokd install hub` again (or restart a hub run by
   hand). Open `http://127.0.0.1:8150/`. It listens on 127.0.0.1 only; there is no login and no access from another Mac.

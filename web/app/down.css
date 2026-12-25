@@ -1,0 +1,68 @@
+/* Spokd web app: the top-to-bottom layout (web/mockups/d-vertical). Every layout rule is under body.down; Across is app.css alone. */
+a.stat { display: block; color: inherit; text-decoration: none; }
+a.stat:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.dw-ctx, .dw-dist { display: none; }
+
+body.down {
+  --sc-stops: #1D1D1F 0%, #E5E5EA 50%, #F45BFF 58.33%, #E04EFF 66.67%, #C944FF 75%, #B13CFF 83.33%, #9A35FF 91.67%, #8A2EFF 100%;
+  --sc-grad: linear-gradient(90deg, var(--sc-stops));
+  --col-gap: 16px;
+}
+body.down .links { display: none; }
+body.down .stage { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+body.down .stage .col-macs { grid-column: auto; }
+body.down .col + .col::before { content: "↓"; position: absolute; top: -28px; left: 50%; color: var(--muted); font-size: 16px; line-height: 24px; }
+
+/* 1. queue: a band of job chips */
+body.down .jobs { grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 8px; }
+body.down .job { align-content: start; }
+
+/* 2. decides: next job, one walk cell above each Mac, run times */
+body.down .walk { grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: var(--col-gap); }
+body.down .walk li { padding: 12px; border-radius: var(--r-inset); background: var(--page); cursor: pointer; align-content: start; }
+body.down .walk li::after { display: none; }
+body.down .walk li.win { box-shadow: inset 0 0 0 1.5px var(--accent); }
+body.down .walk li.sel { box-shadow: inset 0 0 0 2px var(--ink); }
+body.down .dw-dist:not([hidden]) { display: block; max-width: 420px; margin-top: 12px; padding: 12px; border-radius: var(--r-inset); background: var(--page); min-width: 0; }
+body.down .sched.sel > :not(.dw-ctx, .dw-dist-mac) { display: none; }
+body.down .dw-ctx:not([hidden]) { display: grid; gap: 8px; min-width: 0; }
+.dw-h { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.dw-h b { font-size: 22px; font-weight: 600; letter-spacing: -.025em; }
+.dw-h .btn { margin-left: auto; }
+.dw-why { color: var(--ink-2); }
+.dw-why.warn { color: var(--warn-ink); }
+.dw-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.dw-col { padding: 8px 12px; border-radius: var(--r-inset); background: var(--page); min-width: 0; }
+.dw-col h3 { margin: 0 0 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.dw-col ul { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+.dw-col li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; min-width: 0; }
+.dw-col li b { font-weight: 600; text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.dw-col li.bad b { color: var(--down-ink); font-weight: 500; }
+.dw-a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* 3. Macs side by side, in priority order, under their walk cells */
+body.down .mac-list { grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: var(--col-gap); padding: 0 16px; align-items: start; }
+body.down .mac { order: var(--rank, 0); cursor: pointer; min-width: 0; align-content: start; }
+body.down .mac.sel { box-shadow: 0 0 0 2px var(--ink); }
+
+/* slot rings, 8 to a row as large as their column: dark, then grey at half, then violet at the usual time */
+body.down .slots { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; }
+body.down .slot { border-radius: 50%; background: var(--page); }
+body.down .slot.on { background: conic-gradient(var(--sc-stops)); }
+body.down .slot.on::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(transparent calc(var(--p) * 1turn), var(--surface-2) 0); }
+body.down .slot.on.new { background: repeating-conic-gradient(var(--faint) 0 10deg, var(--page) 10deg 20deg); }
+body.down .slot.on.new::before { display: none; }
+body.down .slot.on::after { border-radius: 50%; inset: 4px; }
+
+/* gradient meters: the scale lies on the whole track, the fill only uncovers it; a dark tick marks the value */
+body.down .meter { container-type: inline-size; background: var(--page); box-shadow: inset 0 0 0 1px var(--line); }
+body.down .meter i { background: var(--sc-grad); background-size: 100cqw 100%; box-shadow: inset -2px 0 0 #1D1D1F; }
+body.down .meter[data-tone="warn"] { box-shadow: inset 0 0 0 1px var(--warn-ink); }
+body.down .meter[data-tone="bad"] { box-shadow: inset 0 0 0 1px var(--down-ink); }
+body.down .gauges { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+
+@media (max-width: 900px) {
+  body.down .walk, body.down .mac-list { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  body.down .mac-list { padding: 0; }
+  .dw-cols { grid-template-columns: minmax(0, 1fr); }
+}

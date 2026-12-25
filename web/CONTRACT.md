@@ -345,3 +345,18 @@ tests `src/web_text_test.v`, `src/events_test.v`.
   cursor past the end (a new attempt began) answers from the start with a note. Lines are untrusted program text: control
   characters removed (ASCII, C1, bidirectional), tabs made spaces, cut to 2000 characters, `<root>` and `~` as above.
 - The page header has a small "Log" link to `/log.txt`.
+
+## 11. Job list and run times (2026-12-25)
+
+Same security rules as section 7 (GET/HEAD only). Embedded and served besides section 4: `/jobs` (`jobs.html`), `/jobs.js`,
+`/down.js`, `/down.css`, `/dist.js`. An unknown or twice-given parameter is a 400 `{"error":""}`.
+
+- `GET /api/jobs?state=done|running|waiting|held|failed&limit=1..500&offset=&q=` (defaults: `done`, 100, 0) ->
+  `{"total":n,"offset":n,"jobs":[{"id","kind","mac"|null,"label"|null,"seconds"|null,"finished"|null,"why"|null,"log":bool}]}`.
+  `total` counts the matches before paging. `q`: substring, any case, of id, kind, Mac name, label or why. Order: done and failed
+  newest end first, running and held oldest first, waiting in hand-out order. `seconds`: measured run time (done, failed), time so
+  far (running), else null. `label` is the Mac's label, else its name. `log`: the hub has an output of the job (`/log.txt?job=`).
+  Jobs ended before this version have null `mac`, `seconds`, `finished`.
+- `GET /api/runtimes?kind=K[&mac=name or label]` -> `{"kinds":[""],"kind":"","n":n,"samples":[seconds],"last":{"id","mac","label","seconds"}|null}`.
+  Good runs only, newest last, 200 at most. Without `kind`: the kind of the newest run (`""` when none). `kinds`: configured kinds
+  and kinds with runs. The hub keeps 500 runs per kind in `jobs.json`; they survive a restart and start empty.

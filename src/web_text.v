@@ -189,6 +189,17 @@ fn (mut h Hub) web_log_txt(query string) WebResp {
 	return txt_ok(b.str(), extra)
 }
 
+// job_log_file is the newest output the hub has of a job (attempts att down to 0) and its attempt; '' when none.
+fn (h &Hub) job_log_file(id string, att int) (string, int) {
+	for a := att; a >= 0; a-- {
+		p := os.join_path(h.job_logs, place_log_name(id, a))
+		if os.is_file(p) {
+			return p, a
+		}
+	}
+	return '', -1
+}
+
 // web_job_log answers /log.txt?job=<id>: a page of the output of the last attempt of the job that the hub ran itself (the
 // output of an attempt on a spoke stays on that Mac). Cursors are byte offsets in that output. Lines are program text:
 // control characters removed, cut to 2000 characters, the folder of the app and the home folder hidden.
@@ -206,14 +217,7 @@ fn (mut h Hub) web_job_log(id string, q EvQuery) WebResp {
 	if i < 0 {
 		return txt_error(404, 'no job "${id}" in the list of the hub')
 	}
-	mut path, mut found := '', -1
-	for a := att; a >= 0; a-- {
-		p := os.join_path(h.job_logs, place_log_name(id, a))
-		if os.is_file(p) {
-			path, found = p, a
-			break
-		}
-	}
+	path, found := h.job_log_file(id, att)
 	if path == '' {
 		where := if mac != '' && mac != jobs_hub_name { ' (now on ${mac})' } else { '' }
 		return txt_error(404, 'the hub has no output of "${id}"${where}: the output of a job run on a spoke stays on that Mac')

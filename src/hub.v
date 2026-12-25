@@ -374,6 +374,7 @@ fn (mut h Hub) save() {
 		all:   h.jobs.all.clone()
 		usual: h.jobs.usual.clone()
 		peak:  h.jobs.peak.clone()
+		runs:  h.jobs.runs.clone()
 	}
 	mut memo := h.memo
 	memo.afters = h.memo.afters.clone()
@@ -1702,6 +1703,9 @@ fn (mut h Hub) finish(mut s HubPlace, g &HubGive, ok bool, why string) {
 	s.mine.delete(g.key)
 	last := s.own || h.own_places() == 0
 	counted := h.jobs.finished(g.job.id, g.job.att, ok, why, g.seconds, last)
+	if counted {
+		h.jobs.note_end(g.job.id, g.job.mac, g.seconds, hub_now())
+	}
 	if counted && ok {
 		h.jobs.note_peak(g.job.id, g.peak_mb)
 	}

@@ -1,0 +1,45 @@
+<!doctype html>
+<!--
+  Spokd job list (opened in a new tab from the main page): /jobs?state=done|running|waiting|held|failed
+  Data: GET /api/jobs (jobs.js). Mock mode: ?mock=1. Styles: app.css only. CSP: no inline script or style.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Spokd jobs</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/jobs.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="brand-name">Spokd</span><span class="brand-sub">jobs</span></div>
+  <span class="mock-tag" id="mock-tag" hidden>Mock data</span>
+  <span class="grow"></span>
+  <a class="hdr-link" href="/">Hub page</a>
+  <span class="chip live-chip" id="live" data-state="wait" role="status"><i class="dot" aria-hidden="true"></i><span id="live-text">Connecting</span></span>
+</header>
+<div class="banner" id="banner" role="alert" hidden></div>
+<main id="main">
+  <section class="hero">
+    <div><h1 id="title">Jobs</h1><p id="range" class="muted num" aria-live="polite"></p></div>
+  </section>
+  <div class="seg" id="seg" role="radiogroup" aria-label="Job state"></div>
+  <div class="field">
+    <label for="q">Filter</label>
+    <textarea id="q" rows="1" spellcheck="false" autocomplete="off" placeholder="job id, kind, Mac"></textarea>
+  </div>
+  <section class="card">
+    <div class="empty" id="empty">Loading</div>
+    <ul class="fail-list" id="list" aria-label="Jobs"></ul>
+  </section>
+  <div class="foot">
+    <button type="button" class="btn" id="prev" disabled>Previous</button>
+    <span class="muted num" id="page"></span>
+    <button type="button" class="btn" id="next" disabled>Next</button>
+  </div>
+</main>
+</body>
+</html>

@@ -28,7 +28,23 @@ pub mut:
 	hub_only bool   // failed once on a spoke: only the hub may retry it
 	usual    f64    // seconds of the last good run, 0 = unknown
 	first    bool   // added by `spokd run --first`: handed out before every job without it (absent in an older list = false)
+	ran      string // the Mac of the last end (done or failed): `mac` is empty then; for /api/jobs
+	seconds  f64    // seconds of the last end, 0 = not measured
+	ended    f64    // time of the last end, 0 = unknown (not ended, or saved by an older hub)
 }
+
+// Run is one successful end of a job: what the run time statistics are made of.
+pub struct Run {
+pub mut:
+	id      string
+	kind    string
+	mac     string
+	seconds f64
+	at      f64
+}
+
+// Good runs kept per kind (about 80 bytes each in jobs.json).
+const jobs_runs_max = 500
 
 // Jobs is the whole list plus the memory of how long each job usually takes and the peak memory it needed (MB, measured
 // by the spoke, PLAN-BALANCE.md "Memory per job"; absent in a list saved by an older hub = never measured).
@@ -37,6 +53,7 @@ pub mut:
 	all   []Job
 	usual map[string]f64
 	peak  map[string]int
+	runs  []Run // the last good runs, oldest first, at most jobs_runs_max per kind (/api/runtimes)
 }
 
 // jobs_active tells if a state still has to be worked on or is being worked on.
@@ -205,6 +222,35 @@ pub fn (mut j Jobs) finished(id string, att int, ok bool, why string, seconds f6
 		j.all[i].why = why
 	}
 	return true
+}
+
+// note_end records how a job ended (after `finished` accepted it): on the job for /api/jobs, and, when it is done, in
+// `runs`. A job that went back to waiting has not ended: nothing is recorded.
+pub fn (mut j Jobs) note_end(id string, mac string, seconds f64, now f64) {
+	i := j.jobs_index(id)
+	if i < 0 || jobs_active(j.all[i].state) {
+		return
+	}
+	j.all[i].ran = mac
+	j.all[i].seconds = seconds
+	j.all[i].ended = now
+	if j.all[i].state != .done {
+		return
+	}
+	kind := j.all[i].kind
+	j.runs << Run{id, kind, mac, seconds, now}
+	mut n, mut oldest := 0, -1
+	for k, r in j.runs {
+		if r.kind == kind {
+			n++
+			if oldest < 0 {
+				oldest = k
+			}
+		}
+	}
+	if n > jobs_runs_max {
+		j.runs.delete(oldest)
+	}
 }
 
 // note_peak keeps the peak memory a job needed, for its next run (balance.v need_mb). 0 or less = not measured: the

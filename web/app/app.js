@@ -260,6 +260,8 @@
       requestAnimationFrame(() => drawLinks(st, next));
       app.seenJobs = new Set(st.macs.flatMap((m) => m.running.map((j) => j.id)));
       app.first = false;
+      // the top-to-bottom layout (down.js) adds to what was just painted
+      if (window.SpokdDown) window.SpokdDown.paint(st, next, { lab, byRank, macStatus, fmtDur, fmtMb, thermalName, PRESSURE, runtimes: MOCK ? Mock.runtimes : null });
     }
     cls($("main"), "stale", !!app.err && !!st);
     cls(document.body, "nostate", !st);
@@ -333,7 +335,7 @@
       ["done", r.done, "Done"], ["running", r.running, "Running"], ["waiting", r.waiting, "Waiting"],
       ["held", r.held, "Held"], ["failed", r.failed, "Failed"],
     ];
-    keyed($("stats"), stats, (x) => x[0], () => h("div", { class: "stat" }, h("b", { class: "num" }, h("span", { class: "v" })), h("span", { class: "l" })),
+    keyed($("stats"), stats, (x) => x[0], (x) => h("a", { class: "stat", href: `/jobs?state=${x[0]}`, target: "_blank", rel: "noopener" }, h("b", { class: "num" }, h("span", { class: "v" })), h("span", { class: "l" })),
       (el, [k, v, l]) => {
         const bad = k === "failed" && v > 0;
         cls(el, "bad", bad);
@@ -512,7 +514,8 @@
     }
     const head = st.queue[0];
     const hubName = (st.macs.find((m) => m.is_hub) || { name: "hub" }).name;
-    setText(box._who.querySelector("b"), hubName);
+    setText(box._who.querySelector("b"), lab(hubName));
+    setText($("sched-title"), `${lab(hubName)} decides`);
     setText(box._now.querySelector(".lbl"), head ? "Next job" : "No job waits");
     setText(box._now.querySelector(".mono"), head ? head.id : "—");
     setText(box._now.querySelector(".sub"), head
@@ -1210,7 +1213,22 @@
     });
     window.addEventListener("hashchange", () => { if (keyFromHash() !== scen) choose(keyFromHash()); });
     build(keyFromHash()); paintSeg();
-    return { state, post };
+    // sample run times (seconds, newest last) in the shape of GET /api/runtimes: fake, mock mode only
+    function runtimes(kind, mac) {
+      const BASE = { studies: [48, 120, 0.22], growth: [20, 90, 0.9], pick: [12, 14, 0.15] }; // median s, count, spread
+      const [mid, count, spread] = BASE[kind] || [0, 0, 0];
+      const who = ["hub", "m1", "m2"];
+      let x = kind.length * 97 + 13;
+      const u = () => { x = (x * 1103515245 + 12345) & 0x7fffffff; return (x + 1) / 0x80000001; };
+      const all = Array.from({ length: count }, (_, i) => {
+        const z = Math.sqrt(-2 * Math.log(u())) * Math.cos(2 * Math.PI * u());
+        return { s: Math.round(mid * Math.exp(spread * z) * 10) / 10, mac: who[i % 3] };
+      }).filter((p) => !mac || p.mac === mac);
+      const end = all[all.length - 1];
+      return { kinds: Object.keys(BASE), kind, n: all.length, samples: all.map((p) => p.s).slice(-200),
+        last: end ? { id: `${kind}-sample`, mac: end.mac, label: MOCK_LABELS[end.mac], seconds: end.s } : null };
+    }
+    return { state, post, runtimes };
   })();
 
   poll();

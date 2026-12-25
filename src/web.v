@@ -54,7 +54,8 @@ const web_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-sr
 const web_posts = ['/api/stop', '/api/run', '/api/retry', '/api/pause', '/api/priority']
 
 // The routes read with GET or HEAD.
-const web_gets = ['/', '/index.html', '/app.css', '/app.js', '/api/state', '/log.txt', '/status.txt',
+const web_gets = ['/', '/index.html', '/app.css', '/app.js', '/jobs', '/jobs.js', '/down.js',
+	'/down.css', '/dist.js', '/api/state', '/api/jobs', '/api/runtimes', '/log.txt', '/status.txt',
 	'/llms.txt']
 
 // WebErr is a request refused before it is handled, with its HTTP status.
@@ -447,6 +448,27 @@ fn (mut h Hub) web_handle(req WebReq) WebResp {
 		}
 		'/app.js' {
 			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/app.js').to_string(), '', ''}
+		}
+		'/jobs' {
+			return WebResp{200, 'text/html; charset=utf-8', $embed_file('../web/app/jobs.html').to_string(), '', ''}
+		}
+		'/jobs.js' {
+			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/jobs.js').to_string(), '', ''}
+		}
+		'/down.js' {
+			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/down.js').to_string(), '', ''}
+		}
+		'/down.css' {
+			return WebResp{200, 'text/css; charset=utf-8', $embed_file('../web/app/down.css').to_string(), '', ''}
+		}
+		'/dist.js' {
+			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/dist.js').to_string(), '', ''}
+		}
+		'/api/jobs' {
+			return h.web_jobs(req.query)
+		}
+		'/api/runtimes' {
+			return h.web_runtimes(req.query)
 		}
 		'/api/state' {
 			return web_json(200, h.web_state_json())
