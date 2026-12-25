@@ -391,7 +391,7 @@
       if (m.thermal >= 3 || hotFan) {
         out.push({ key: "hot-" + m.name, tone: m.thermal >= 3 ? "bad" : "warn", icon: "flame", lvl: m.thermal >= 3 ? "Thermal critical" : "Thermal",
           title: `${lab(m.name)} is hot: thermal ${m.thermal} (${thermalName(m.thermal)})`,
-          text: m.fan ? "It takes no new job until it cools down (held from thermal 2)." : "No fan: it takes no new job from thermal 1 until it cools down.",
+          text: m.places === 0 ? "It takes no job anyway: 0 places. Heat does not change the queue." : m.fan ? "It takes no new job until it cools down (held from thermal 2)." : "No fan: it takes no new job from thermal 1 until it cools down.",
           mac: m.name, pause: m.places > 0 });
       }
       if (m.pressure >= 4) {
@@ -437,10 +437,10 @@
         setText(h3.querySelector(".tt"), a.title);
         setText(el.querySelector("p"), a.text);
         const acts = [];
-        if (a.mac) acts.push({ k: "show", label: `Show ${a.mac}`, icon: "arrow", cl: "sm ghost", go: () => focusMac(a.mac) });
+        if (a.mac) acts.push({ k: "show", label: `Show ${lab(a.mac)}`, icon: "arrow", cl: "sm ghost", go: () => focusMac(a.mac) });
         if (a.pause && macBy.get(a.mac)) {
           const p = macBy.get(a.mac).paused;
-          acts.push({ k: "pause", label: p ? `Resume ${a.mac}` : `Pause ${a.mac}`, icon: p ? "play" : "pause", cl: "sm", go: () => setPaused(a.mac, !p) });
+          acts.push({ k: "pause", label: p ? `Resume ${lab(a.mac)}` : `Pause ${lab(a.mac)}`, icon: p ? "play" : "pause", cl: "sm", go: () => setPaused(a.mac, !p) });
         }
         if (a.run) acts.push({ k: "run", label: "Go to Run", icon: "play", cl: "sm", go: () => focusRun() });
         if (a.dismiss) acts.push({ k: "dismiss", label: "Dismiss", icon: "ok", cl: "sm ghost", go: () => { app.dismissed = a.dismiss; render(); } });
@@ -841,7 +841,7 @@
   async function setPaused(mac, paused) {
     try {
       await post("/api/pause", { mac, paused });
-      toast("ok", paused ? `${mac} paused: it takes no new job` : `${mac} resumed`, MOCK ? "mock" : "Kept in memory only: a hub restart resets it.");
+      toast("ok", paused ? `${lab(mac)} paused: it takes no new job` : `${lab(mac)} resumed`, MOCK ? "mock" : "Kept in memory only: a hub restart resets it.");
       refreshSoon();
     } catch (x) { toast("bad", x.message); }
   }
@@ -895,7 +895,7 @@
     try {
       const d = await post("/api/priority", { priority: list });
       app.prioDraft = null;
-      toast("ok", `Priority: ${(d.priority || list).join(" → ") || "spokes by name, then the hub"}`, MOCK ? "mock" : "Kept in memory only: a hub restart returns to spokd.json.");
+      toast("ok", `Priority: ${(d.priority || list).map(lab).join(" → ") || "spokes by name, then the hub"}`, MOCK ? "mock" : "Kept in memory only: a hub restart returns to spokd.json.");
       refreshSoon();
     } catch (x) { toast("bad", x.message); }
   }
