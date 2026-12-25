@@ -33,11 +33,12 @@ pub:
 	pages_to     string
 	places       map[string]int
 	kinds        map[string]Kind
-	serve        Kind        // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
-	candles_copy CandlesCopy // a copy of Candlesourcd on some spokes (copy.v); root empty = none
-	priority     []string    // who gets a waiting job first, by Mac name (balance.v); empty = the spokes, then the hub
-	cleanup      string      // run on a spoke after each job, in the background (cleanup.v); '' = none. Never on the hub
-	web_port     int         // the web app on 127.0.0.1 (web.v); 0 = off
+	serve        Kind              // the program each spoke keeps running (build, needs, run); run empty = none (serve.v)
+	candles_copy CandlesCopy       // a copy of Candlesourcd on some spokes (copy.v); root empty = none
+	priority     []string          // who gets a waiting job first, by Mac name (balance.v); empty = the spokes, then the hub
+	cleanup      string            // run on a spoke after each job, in the background (cleanup.v); '' = none. Never on the hub
+	web_port     int               // the web app on 127.0.0.1 (web.v); 0 = off
+	labels       map[string]string // a name to show for a Mac, by its name ("hub" for the hub): the page, /status.txt, /log.txt; names stay the identifiers
 }
 
 // CandlesCopy: the optional top-level "candles_copy" (PLAN-CANDLES.md, T3). The hub runs `build` (in the root of the app) once a day
@@ -64,7 +65,8 @@ const config_default_pages_port = 18103 // on the hub: the relay of page request
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
 
 const config_top_fields = ['hub_port', 'find_port', 'candles_port', 'candles_to', 'pages_port',
-	'pages_to', 'places', 'kinds', 'serve', 'candles_copy', 'priority', 'cleanup', 'web_port']! // the only fields of the file
+	'pages_to', 'places', 'kinds', 'serve', 'candles_copy', 'priority', 'cleanup', 'web_port',
+	'labels']! // the only fields of the file
 const config_copy_fields = ['build', 'root', 'macs', 'port', 'settle_s', 'at', 'mode', 'max_body_mb']! // the only fields of "candles_copy"
 const config_copy_required = ['build', 'root', 'macs']! // they have no default
 const config_copy_default_port = 18124 // on a spoke: the Candlesourcd copy
@@ -144,6 +146,7 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 		priority:     priority
 		cleanup:      config_str(m, 'cleanup', '')!
 		web_port:     web_port
+		labels:       config_labels(m)!
 	}
 }
 
@@ -438,4 +441,42 @@ fn key_read(file string) ![]u8 {
 		return error('${file}: the key must be ${key_size} bytes, this file has ${b.len}')
 	}
 	return b
+}
+
+// A label is shown, never used to find anything but a Mac in ?mac= of /log.txt: at most this many characters.
+const config_label_max = 24
+
+// config_labels: the optional "labels", {"<Mac name>": "<label>"}. A label is printable text (no control character), not empty,
+// at most 24 characters, without spaces at its ends, and used by one Mac only; it may not be the name of another Mac listed.
+fn config_labels(m map[string]json2.Any) !map[string]string {
+	v := m['labels'] or { return map[string]string{} }
+	obj := config_object(v, 'labels')!
+	mut out := map[string]string{}
+	mut seen := map[string]string{}
+	for name, lv in obj {
+		at := 'labels.${name}'
+		if name == '' || txt_strip(name) != name {
+			return error('"labels" has a bad Mac name')
+		}
+		if lv !is string {
+			return error('"${at}" must be a text')
+		}
+		label := lv.str()
+		if label == '' || label.trim_space() != label || txt_strip(label) != label
+			|| label.runes().len > config_label_max {
+			return error('"${at}" must be printable text of 1 to ${config_label_max} characters, no space at its ends')
+		}
+		key := label.to_lower()
+		if other := seen[key] {
+			return error('"${at}": the label "${label}" is also the one of "${other}"')
+		}
+		seen[key] = name
+		out[name] = label
+	}
+	for name, label in out {
+		if label != name && label in out {
+			return error('"labels.${name}": "${label}" is the name of another Mac')
+		}
+	}
+	return out
 }

@@ -260,6 +260,10 @@ One more optional entry, `web_port` (a whole number; absent or `0` = off): the h
 to watch and steer the work (README.md "Web app", web/CONTRACT.md). It must differ from `hub_port`, `pages_port` and
 `candles_port`. An older `spokd` refuses the field, so add it only after the new build is installed.
 
+And `labels` (an object, Mac name to a label of 1 to 24 printable characters, one label per Mac): what the web page,
+`/status.txt` and `/log.txt` show for a Mac; names stay the identifiers. Read by the hub only (a spoke is not told). An older
+`spokd` refuses it too.
+
 ## 6. The repository
 
 `/Users/admin/CompilePlayGround/Spokd`, with its own git, next to Tradecore. Backtestd links to it: `Backtestd/backend/spokd -> ../../Spokd`.

@@ -111,6 +111,7 @@ struct WebJob {
 struct WebMac {
 mut:
 	name        string
+	label       string // spokd.json "labels", else the name: what the page shows (the name stays the identifier)
 	is_hub      bool
 	connected   bool
 	away_since  string
@@ -280,8 +281,10 @@ fn (mut h Hub) web_snap() WebSnap {
 fn (h &Hub) web_mac(m &HubMac) WebMac {
 	mm := m.last.metrics
 	away := m.away != ''
+	label := h.mac_label(m.name)
 	mut out := WebMac{
 		name:        m.name
+		label:       if label == '' { m.name } else { label }
 		is_hub:      m.name == jobs_hub_name
 		connected:   !away
 		away_since:  m.away
@@ -511,6 +514,8 @@ fn web_encode(s WebSnap) string {
 fn web_mac_json(mut b strings.Builder, m WebMac) {
 	b.write_string('{"name":')
 	web_jstr(mut b, m.name)
+	b.write_string(',"label":')
+	web_jstr(mut b, m.label)
 	b.write_string(',"is_hub":${m.is_hub},"connected":${m.connected},"away_since":')
 	web_jstr(mut b, m.away_since)
 	b.write_string(',"paused":${m.paused},"rank":${m.rank},"places":${m.places},"free_places":${m.free_places},"cores":${m.cores},"load":${web_num(m.load)},"mem_free_mb":${m.mem_free_mb},"mem_total_mb":${m.mem_total},"pressure":${m.pressure},"thermal":${m.thermal},"fan":${m.fan},"gap_s":${web_num(m.gap_s)},"held":')

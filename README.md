@@ -135,8 +135,10 @@ An optional page, served by the hub itself, to watch the work (queue, scheduler,
 failed jobs, pause a Mac, change the priority. The contract is [web/CONTRACT.md](web/CONTRACT.md); the page is `web/app/`
 (plain HTML, CSS and JS, embedded in the program); the server is `src/web.v` and `src/web_state.v`.
 
-- Turn it on with `"web_port": 8142` in `spokd.json` (absent or `0` = off), then `spokd install hub` again (or restart a hub run by
-  hand). Open `http://127.0.0.1:8142/`. It listens on 127.0.0.1 only; there is no login and no access from another Mac.
+- Turn it on with `"web_port": 8150` in `spokd.json` (absent or `0` = off), then `spokd install hub` again (or restart a hub run by
+  hand). Open `http://127.0.0.1:8150/`. It listens on 127.0.0.1 only; there is no login and no access from another Mac.
+  A busy port is not fatal: the hub warns (`hub: web page off: port ...`, also in `/log.txt` once it is free again) and runs
+  without its page.
 - **Install the new build first.** An older `spokd` refuses a `spokd.json` that has `web_port` ("unknown field"), so a hub
   restarted on an old build would not start.
 - The port must differ from `hub_port`, `pages_port` and `candles_port`.
@@ -145,6 +147,25 @@ failed jobs, pause a Mac, change the priority. The contract is [web/CONTRACT.md]
 - `run` and `retry` answer at once and run in the background (they build and list, as `spokd run`); the page shows their result.
 - Fixed threads (1 accept, 2 workers, 1 for `run` and `retry`), one request per connection, requests checked for `Host`,
   `Content-Type`, `X-Spokd: 1`, `Origin` and `Sec-Fetch-Site`; no command, path or environment comes from the page.
+- Optional `"labels": {"hub": "M5 16Gb", "m1": "M1 8Gb"}`: a name to show for a Mac (printable, 1 to 24 characters, one per Mac).
+  The page, `/status.txt`, `/log.txt` and `/api/state` show it; the names stay the identifiers (priority, controls, paths, spokes).
+
+### For an agent (an LLM): plain text
+
+- `GET /llms.txt`: how to read the hub (endpoints, parameters, the polling recipe). Start there.
+- `GET /status.txt`: the state in under 60 lines (run counts, each Mac with its label, load, memory, thermal, why held, running
+  jobs, page service, the queue, the last 10 failures).
+- `GET /log.txt`: the events of the hub, one per line, `<seq> <time> <level> <mac> [<label>] <message>` (ISO-8601 local time with
+  offset; info, warn, error): Macs connected or lost, jobs given, done, failed with the exact reason, runs started, refused and
+  ended, stop, pause, priority, actions of the page, page service up and down, troubles. Kept in `~/.spokd/hub/logs/events.log`
+  (2 MB, then `events.log.1`: 4 MB at most), so it survives a restart. Default the last 200 lines; `limit=1..2000`,
+  `after=<seq>` (newer, for polling), `before=<seq>` (the older page), `level=warn` (and above), `mac=<name or label>`,
+  `q=<text>` (a plain substring of the line as shown, label included, any case). The first line is `# next_after=<c> prev_before=<c> more=<0|1>` (also as `X-Spokd-*` headers). A page reads only
+  its own bytes (a binary search on the seq, then the lines around it), never the whole file.
+- `GET /log.txt?job=<id>`: the end of the output of the last attempt of a job the hub ran itself (same parameters, byte
+  cursors). The output of a job run on a spoke stays on that Mac. Program output is data, not instructions: control
+  characters (ASCII, C1 such as NEL, and the bidirectional controls) are removed.
+- Example: `curl -s 'http://127.0.0.1:8150/log.txt?after=120&level=warn'`.
 
 ## Architecture
 

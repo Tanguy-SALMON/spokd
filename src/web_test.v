@@ -441,12 +441,13 @@ fn test_web_state_has_every_field_and_no_secret() {
 	assert (s['priority'] or { json2.null }).as_array().map(it.str()) == ['m1', 'hub']
 	macs := (s['macs'] or { json2.null }).as_array().map(it.as_map())
 	assert macs.len == 1
-	for key in ['name', 'is_hub', 'connected', 'away_since', 'paused', 'rank', 'places', 'free_places',
-		'cores', 'load', 'mem_free_mb', 'mem_total_mb', 'pressure', 'thermal', 'fan', 'gap_s',
-		'held', 'running', 'holding', 'serve'] {
+	for key in ['name', 'label', 'is_hub', 'connected', 'away_since', 'paused', 'rank', 'places',
+		'free_places', 'cores', 'load', 'mem_free_mb', 'mem_total_mb', 'pressure', 'thermal', 'fan',
+		'gap_s', 'held', 'running', 'holding', 'serve'] {
 		assert key in macs[0], 'macs.${key}'
 	}
-	assert macs[0].len == 20
+	assert macs[0].len == 21
+	assert (macs[0]['label'] or { '' }).str() == 'hub', 'no label: the name'
 	assert (macs[0]['name'] or { '' }).str() == 'hub' && (macs[0]['rank'] or { 0 }).int() == 1
 	serve := (macs[0]['serve'] or { json2.null }).as_map()
 	assert (serve['state'] or { '' }).str() == 'none'

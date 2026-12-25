@@ -142,6 +142,8 @@
   const PRESSURE = { 0: "unknown", 1: "normal", 2: "warn", 4: "critical" };
   const THERMAL = ["nominal", "moderate", "heavy", "critical"];
   const thermalName = (t) => THERMAL[Math.min(t, 3)] || "unknown";
+  // the label of a Mac (spokd.json "labels", else its name): shown only; the name stays the key of every control
+  const lab = (name) => (app.labels && app.labels.get(name)) || name;
   const pctOf = (j) => (j.usual_s > 0 ? Math.round((j.seconds / j.usual_s) * 100) : null);
 
   // ───────────────────────── derived view of a state ─────────────────────────
@@ -223,6 +225,7 @@
     try {
       const st = MOCK ? Mock.state() : await getState();
       app.st = st; app.okAt = Date.now(); app.err = "";
+      app.labels = new Map(st.macs.map((m) => [m.name, m.label || m.name]));
       render();
       schedule(busyAction(st) ? ACTION_POLL_MS : POLL_MS); // follow a slow action closely
     } catch (e) {
@@ -316,10 +319,10 @@
       setText(sub, r.done || r.failed ? `Last run: ${r.done} done, ${r.failed} failed.` : "Start a run below, or with spokd run.");
     } else {
       parts.push(`${r.kinds.join(", ") || "Run"}: `, h("em", { text: `${busy} of ${places}` }), " places busy, ");
-      if (next) parts.push("next job goes to ", h("em", { text: next.mac }), ".");
+      if (next) parts.push("next job goes to ", h("em", { text: lab(next.mac) }), ".");
       else if (st.queue_total) parts.push("the next job waits: no Mac may take it now.");
       else parts.push("nothing else waits.");
-      const order = byRank(st.macs).map((m) => m.name).join(" → ");
+      const order = byRank(st.macs).map((m) => lab(m.name)).join(" → ");
       setText(sub, `${r.done} done, ${r.failed} failed, ${r.left} left · running for ${fmtDur(st.now - r.since)} · priority ${order}`);
     }
     // the headline is rebuilt only when its words change (it is not focusable)
@@ -378,31 +381,31 @@
     const live = new Set();
     for (const m of st.macs) {
       if (!m.connected) {
-        out.push({ key: "away-" + m.name, tone: "warn", icon: "off", lvl: "Mac away", title: `${m.name} is away since ${m.away_since || "?"}`,
+        out.push({ key: "away-" + m.name, tone: "warn", icon: "off", lvl: "Mac away", title: `${lab(m.name)} is away since ${m.away_since || "?"}`,
           text: `Its ${plural(m.places, "place")} are out of the run; its jobs went back to the queue. It comes back by itself when it reconnects.`, mac: m.name });
         continue;
       }
       const hotFan = m.fan ? m.thermal >= 2 : m.thermal >= 1;
       if (m.thermal >= 3 || hotFan) {
         out.push({ key: "hot-" + m.name, tone: m.thermal >= 3 ? "bad" : "warn", icon: "flame", lvl: m.thermal >= 3 ? "Thermal critical" : "Thermal",
-          title: `${m.name} is hot: thermal ${m.thermal} (${thermalName(m.thermal)})`,
+          title: `${lab(m.name)} is hot: thermal ${m.thermal} (${thermalName(m.thermal)})`,
           text: m.fan ? "It takes no new job until it cools down (held from thermal 2)." : "No fan: it takes no new job from thermal 1 until it cools down.",
           mac: m.name, pause: m.places > 0 });
       }
       if (m.pressure >= 4) {
-        out.push({ key: "mem-" + m.name, tone: "bad", icon: "mem", lvl: "Memory pressure", title: `${m.name}: memory pressure critical`,
+        out.push({ key: "mem-" + m.name, tone: "bad", icon: "mem", lvl: "Memory pressure", title: `${lab(m.name)}: memory pressure critical`,
           text: `${fmtMb(m.mem_free_mb)} free of ${fmtMb(m.mem_total_mb)}. It takes no new job until the pressure drops.`, mac: m.name, pause: m.places > 0 });
       }
       if (!hotFan && m.thermal < 3 && m.pressure < 4 && !m.is_hub && m.places > 0 && !m.paused && m.running.length === 0 && m.holding.length === 0 && st.queue_total > 0 && !st.run.stopped) {
         const key = "idle-" + m.name;
         live.add(key);
-        if (seen(key)) out.push({ key, tone: "warn", icon: "idle", lvl: "Spoke idle", title: `${m.name} is idle while ${plural(st.queue_total, "job")} wait`,
+        if (seen(key)) out.push({ key, tone: "warn", icon: "idle", lvl: "Spoke idle", title: `${lab(m.name)} is idle while ${plural(st.queue_total, "job")} wait`,
           text: m.held ? `The hub holds it: ${m.held}.` : `${plural(m.free_places, "free place")}, no hold reported. If it lasts, check the spoke.`, mac: m.name });
       }
       if (!m.is_hub && m.serve.state !== "ready" && (app.wasReady.has(m.name) || anyReady)) {
         const starting = m.serve.state === "starting";
         out.push({ key: "serve-" + m.name, tone: starting ? "info" : "bad", icon: "page", lvl: "Page service",
-          title: starting ? `${m.name} page service is starting` : `${m.name} page service is down`,
+          title: starting ? `${lab(m.name)} page service is starting` : `${lab(m.name)} page service is down`,
           text: starting ? "Connected, no page link ready yet. Pages go to the other spokes meanwhile." : "It gets no page request; the relay sends them to the other spokes or the hub.", mac: m.name });
       }
     }
@@ -532,12 +535,12 @@
         const dot = li.querySelector(".dot");
         const dotWant = state === "win" ? "i:ok" : state === "held" ? "i:pause" : state === "off" ? "i:off" : `n:${i + 1}`;
         if (dot._w !== dotWant) { dot.textContent = ""; dot.append(dotWant.startsWith("i:") ? icon(dotWant.slice(2)) : String(i + 1)); dot._w = dotWant; }
-        setText(li.querySelector(".row b"), m.name);
+        setText(li.querySelector(".row b"), lab(m.name));
         setText(li.querySelector(".row span"), `priority ${i + 1}${m.places ? ` · ${m.free_places} of ${m.places} free` : ""}`);
         setTag(li.querySelector(".tag"), tone, word, ic);
       });
     let v;
-    if (next && head) v = [`Goes to `, h("b", { text: next.mac }), next.stall ? ": nothing runs, so the first free Mac takes it." : "."];
+    if (next && head) v = [`Goes to `, h("b", { text: lab(next.mac) }), next.stall ? ": nothing runs, so the first free Mac takes it." : "."];
     else if (head) v = [st.run.stopped ? "Stopped: nothing is given until the next run." : "Waits: no Mac may take it now. It goes as soon as a place frees or a hold ends."];
     else v = [runActive(st) ? "Nothing waits; the Macs finish what they hold." : "Idle."];
     const span = box._verdict.querySelector("span");
@@ -581,8 +584,8 @@
     const status = macStatus(st, m);
     cls(el, "away", !m.connected);
     cls(el, "next", !!next && next.mac === m.name && st.queue_total > 0);
-    setAttr(el, "aria-label", `${m.name}: ${status.word}. ${status.why}`);
-    if (el._name.firstChild == null || el._name.firstChild.textContent !== m.name) { el._name.textContent = m.name; }
+    setAttr(el, "aria-label", `${lab(m.name)}: ${status.word}. ${status.why}`);
+    if (el._name.firstChild == null || el._name.firstChild.textContent !== lab(m.name)) { el._name.textContent = lab(m.name); }
     setText(el._meta, [m.is_hub ? "hub" : "spoke", m.cores ? `${m.cores} cores` : "", m.mem_total_mb ? fmtMb(m.mem_total_mb) : "", `${plural(m.places, "place")}`].filter(Boolean).join(" · "));
     setTag(el._status, status.tone, status.word, status.icon);
     setTag(el._rank, "off", `#${m.rank + 1}`, "up");
@@ -669,7 +672,7 @@
     setAttr(el._pause, "aria-pressed", m.paused ? "true" : "false");
     setBtnLabel(el._pause, m.paused ? "Resume" : "Pause");
     setIcon(el._pause, m.paused ? "play" : "pause");
-    setAttr(el._pause, "aria-label", `${m.paused ? "Resume" : "Pause"} ${m.name}`);
+    setAttr(el._pause, "aria-label", `${m.paused ? "Resume" : "Pause"} ${lab(m.name)}`);
     el.dataset.mac = m.name;
   }
   function paintMacs(st, next) {
@@ -860,14 +863,14 @@
     }, (li, n, i) => {
       li._n = n;
       setText(li.querySelector(".n"), i + 1);
-      setText(li.querySelector(".nm"), n);
+      setText(li.querySelector(".nm"), lab(n));
       const m = macBy.get(n);
       const tg = li.querySelector(".tg");
       const want = !m ? "unknown" : !m.connected ? "away" : m.paused ? "paused" : m.is_hub ? "hub" : "";
       if (tg._w !== want) { tg.textContent = ""; if (want) tg.append(tag(want === "paused" ? "info" : want === "hub" ? "accent" : "off", want, null, true)); tg._w = want; }
       cls(li, "moved", !!app.prioDraft && live[i] !== n);
       li._up.disabled = i === 0; li._dn.disabled = i === names.length - 1;
-      setAttr(li._up, "aria-label", `Move ${n} up`); setAttr(li._dn, "aria-label", `Move ${n} down`);
+      setAttr(li._up, "aria-label", `Move ${lab(n)} up`); setAttr(li._dn, "aria-label", `Move ${lab(n)} down`);
     });
     const dirty = !!app.prioDraft && app.prioDraft.join() !== live.join();
     $("prio-save").disabled = !dirty;
@@ -953,9 +956,10 @@
     const sim = { finish: new Map(), given: new Map(), hold: new Map(), seq: 0, idn: 0, timers: [] };
     let S = null, scen = "balanced", lastReal = 0;
     const t0 = Math.floor(Date.now() / 1000);
+    const MOCK_LABELS = { hub: "M5 16Gb", m1: "M1 8Gb", m2: "M2 16Gb" };
 
     function mac(name, o) {
-      return Object.assign({ name, is_hub: false, connected: true, away_since: "", paused: false, rank: 0, places: 6, free_places: 6, cores: 8, load: 0.6,
+      return Object.assign({ name, label: MOCK_LABELS[name] || name, is_hub: false, connected: true, away_since: "", paused: false, rank: 0, places: 6, free_places: 6, cores: 8, load: 0.6,
         mem_free_mb: 9000, mem_total_mb: 16384, pressure: 1, thermal: 0, fan: true, gap_s: 0.1, held: "", running: [], holding: [],
         serve: { state: "ready", ready_links: 4, busy: 0 } }, o);
     }

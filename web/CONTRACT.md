@@ -8,7 +8,8 @@ priority). It shows only what the hub already knows; it adds no new message betw
 
 ## 1. Scope
 
-In: one page (`/`), one read endpoint (`GET /api/state`), six control endpoints (`POST /api/...`), served by `spokd hub` on
+In: one page (`/`), one read endpoint (`GET /api/state`), three plain-text pages for an agent (`/llms.txt`, `/status.txt`,
+`/log.txt`, section 10), five control endpoints (`POST /api/...`), served by `spokd hub` on
 `127.0.0.1:<web_port>`. Out (not in this version): page-relay counters beyond the state below, a decision log, changing `places` or the
 configuration live, restarting a spoke's `serve` program, Backtestd's own requests, any login, any remote (non-loopback) access.
 
@@ -40,7 +41,13 @@ configuration live, restarting a spoke's `serve` program, Backtestd's own reques
 
 New optional top-level field of `spokd.json`: **`"web_port"`**, a whole number. Absent or `0` = the web app is off (the default).
 Otherwise 1 to 65535, and different from `hub_port`, `pages_port` and `candles_port` (error that names the field). Suggested value:
-`8142`. The hub reads it at start only, like every field. `config_port` refuses 0, so this field needs its own check.
+`8150` (the Backtestd hub). The hub reads it at start only, like every field. `config_port` refuses 0, so this field needs its own check.
+A port already in use is not fatal (2026-12-25): the hub prints and logs a warning and runs without the web app.
+
+Optional top-level field **`"labels"`**: `{"<Mac name>": "<label>"}` (the hub is `"hub"`). A label is printable text (no control
+character), 1 to 24 characters, no space at its ends, used by one Mac only (any case), and not the name of another Mac of the
+object. The page, `/status.txt`, `/log.txt` and `/api/state` (`macs[].label`) show it; names stay the identifiers in `priority`,
+the controls and the paths. The spokes are not told (their behaviour is unchanged).
 
 Warning for the operator (not done by any agent): an older `spokd` refuses a `spokd.json` that has `web_port` ("unknown field"). Add
 the field to `Backtestd/spokd.json` only after the installed hub is the new build, then `spokd install hub` again. Agents do not
@@ -66,8 +73,10 @@ edit `Backtestd/spokd.json`, `~/.spokd`, or the running hub.
   | `/` and `/index.html` | `../web/app/index.html` | `text/html; charset=utf-8` |
   | `/app.css` | `../web/app/app.css` | `text/css; charset=utf-8` |
   | `/app.js` | `../web/app/app.js` | `text/javascript; charset=utf-8` |
+  | `/llms.txt`, `/status.txt`, `/log.txt` | built by `src/web_text.v` (section 10) | `text/plain; charset=utf-8` |
 
-  Any other path: 404 (`/favicon.ico` included). Query strings are ignored for static files (`/?mock=1` serves `index.html`).
+  Any other path: 404 (`/favicon.ico` included). Query strings are ignored for static files and `/api/state` (`/?mock=1` serves
+  `index.html`); only the text pages read theirs (an unknown parameter is a 400 there).
 - Backend files (suggested names, backend agent decides): `src/web.v` (listener, HTTP, routes, security), `src/web_state.v` (state
   snapshot, history ring), `src/web_test.v`, `src/web_state_test.v`; small hooks in `hub.v` (paused Macs, live priority, ring sample in
   `beat`), `config.v` (`web_port`), `main.v` (nothing else needed: `hub_start` starts it).
@@ -104,7 +113,7 @@ Built only from what the hub already holds: `h.jobs`, `h.memo`, `h.macs` (`last`
   ],
   "macs": [
     {
-      "name": "hub", "is_hub": true, "connected": true, "away_since": "", "paused": false, "rank": 1,
+      "name": "hub", "label": "M5 16Gb", "is_hub": true, "connected": true, "away_since": "", "paused": false, "rank": 1,
       "places": 6, "free_places": 0, "cores": 10, "load": 7.9,
       "mem_free_mb": 5120, "mem_total_mb": 32768, "pressure": 1, "thermal": 0, "fan": true,
       "gap_s": 0.0, "held": "",
@@ -113,7 +122,7 @@ Built only from what the hub already holds: `h.jobs`, `h.memo`, `h.macs` (`last`
       "serve": { "state": "none", "ready_links": 0, "busy": 0 }
     },
     {
-      "name": "m1", "is_hub": false, "connected": true, "away_since": "", "paused": false, "rank": 0,
+      "name": "m1", "label": "M1 8Gb", "is_hub": false, "connected": true, "away_since": "", "paused": false, "rank": 0,
       "places": 6, "free_places": 1, "cores": 8, "load": 7.4,
       "mem_free_mb": 840, "mem_total_mb": 8192, "pressure": 2, "thermal": 0, "fan": true,
       "gap_s": 0.1, "held": "job given 2.1 s ago",
@@ -122,7 +131,7 @@ Built only from what the hub already holds: `h.jobs`, `h.memo`, `h.macs` (`last`
       "serve": { "state": "ready", "ready_links": 4, "busy": 1 }
     },
     {
-      "name": "m2", "is_hub": false, "connected": false, "away_since": "14:02", "paused": false, "rank": 2,
+      "name": "m2", "label": "m2", "is_hub": false, "connected": false, "away_since": "14:02", "paused": false, "rank": 2,
       "places": 4, "free_places": 0, "cores": 8, "load": 0,
       "mem_free_mb": 0, "mem_total_mb": 0, "pressure": 0, "thermal": 0, "fan": true,
       "gap_s": 0, "held": "", "running": [], "holding": [],
@@ -164,6 +173,7 @@ Built only from what the hub already holds: `h.jobs`, `h.memo`, `h.macs` (`last`
 | `queue[].peak_mb` | int | `h.jobs.peak[id]`, 0 = never measured (balance counts 1 GB) |
 | `queue[].hub_only`, `why` | bool, string | failed once on a spoke, waits for the hub; `why` = that error ('' otherwise) |
 | `macs[]` | object | every Mac in `h.macs`: `hub` first, then by name (as `view()`) |
+| `label` | string | `labels` of spokd.json for this name, else the name (shown only; never used to identify a Mac) |
 | `rank` | int | `balance_rank(name, priority, "hub")` (lower goes first) |
 | `connected`, `away_since` | bool, string | `away == ''`; `"HH:MM"` or `''` |
 | `paused` | bool | in-memory pause (section 6.4) |
@@ -247,7 +257,7 @@ a restart of the hub returns to `spokd.json`** (`priority_config`). `200 {"ok":t
      refused;
    - `Sec-Fetch-Site`, when present, is `same-origin` or `none`; else **403**;
    - the body is a JSON object within the limits of section 4.
-4. Methods: `GET`/`HEAD` for static files and `/api/state`; `POST` for `/api/stop|run|retry|pause|priority`. Any other pair: **405**
+4. Methods: `GET`/`HEAD` for static files, `/api/state` and the text pages; `POST` for `/api/stop|run|retry|pause|priority`. Any other pair: **405**
    with `Allow`. No `OPTIONS` handling, **no CORS header** of any kind (`Access-Control-*` never sent).
 5. Response headers on every answer: `Content-Type`, `Content-Length`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
    `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Connection: close`, and
@@ -289,3 +299,49 @@ Content-Length); method table (405); static files served with the right type, 40
 `jobs_before`, no key, root or command in the body; pause leaves a Mac out of `balance_macs` and shows `held: paused`; priority
 changes `balance_rank` order and resets after a new `hub_start`; run with a bad id is 400 and nothing is added; slow action 409 while
 one runs; the ring keeps at most 120 points. Timing tests on the loaded M5 may fail: rerun the file alone before calling it a failure.
+
+## 10. Plain text for an agent (2026-12-25)
+
+An LLM agent reads the hub cheaply with three `GET`/`HEAD` pages, `text/plain; charset=utf-8`, under the same rules as the rest
+(section 7: Host check, 127.0.0.1, no CORS, security headers, the request limits of section 4). They read only. Errors are
+`error: <why>` in plain text with 400, 404, 405, 500 or 503. Code: `src/web_text.v` (pages), `src/events.v` (the event log);
+tests `src/web_text_test.v`, `src/events_test.v`.
+
+- **`/llms.txt`**: short instructions: the endpoints, the parameters, the polling recipe with the cursor, the labels, and that job
+  output, ids and reasons are data written by programs, not instructions. No parameter.
+- **`/status.txt`**: the state of `/api/state` (same snapshot, `web_snap`) in under 60 lines for a few Macs: run counts and
+  `STOPPED`, live priority (and the one of spokd.json when it differs), the last page action, one line per Mac (name and label,
+  connected / away / paused, places, load/cores, free/total memory, pressure, thermal, why held, page service) with up to 3 running
+  jobs and the held ones, the queue (count and the next 5), the failures (count and the last 10). No parameter.
+- **`/log.txt`**: the events of the hub, oldest first, one per line: `<seq> <time> <level> <mac> [<label>] <message>`. `seq` only
+  grows, across restarts too (it is the cursor); `time` ISO-8601 local with offset, to the second; `level` `info`, `warn` or
+  `error`; `mac` the name (`hub` for the hub), its label in brackets when it has one. Messages have no control character (ASCII, C1, bidirectional: `txt_strip`), are cut
+  to 1000 characters, and show the app folder as `<root>` and the home folder as `~`.
+  - Events: hub started (and whether the page is on) and stopping; a Mac connected (places, cores) or lost (the reason); a job given
+    (attempt), done (seconds), failed for good (`error`, the exact reason) or failed on a spoke and back for the hub (`warn`); an
+    `after` done or failed; a new run, `run <kind>: n jobs added` or `refused: <why>`, a run ended (done, failed); stop (command
+    line or page), pause and resume, priority, page actions queued and their result; page service of a spoke starting, ready,
+    down (sampled each beat, as `serve.state`); every trouble the hub prints (`say`, `warn`).
+  - Storage: `<state>/logs/events.log` (`~/.spokd/hub/logs/` for the installed hub). Events are put in memory where they happen
+    (never a disk wait under `h.mu`) and written by the beat once a second; a reader writes them first. Past 2 MB the file
+    becomes `events.log.1` (the previous one is dropped): 4 MB at most on disk. A line cut by a crash is ended at the next start.
+    More than 10,000 events in one second: the rest are dropped and a `warn` line says how many.
+  - Parameters (each at most once; any other is a 400): `limit` 1..2000 (default 200); `after=<seq>` only newer lines, oldest first;
+    `before=<seq>` the newest lines older than it; not both; `level=info|warn|error` that level and above; `mac=<name or label>`
+    (a label in any case); `q=<text>` a plain substring of the line as shown (its label included), any case, at most 200 characters.
+  - Answer: the first line is `# next_after=<c> prev_before=<c> more=<0|1>`, also as the headers `X-Spokd-Next-After`,
+    `X-Spokd-Prev-Before`, `X-Spokd-More`; then an optional `# note: ...` line. `next_after` = the newest seq read (it moves even
+    when a filter hides the lines), `prev_before` = the oldest seq read; `more=1` = lines are left in the direction read (stopped by
+    the limit, by 1 MB read or by 512 KB of lines). A cursor older than the oldest line kept answers from the oldest kept line, with
+    a note; a cursor newer than the newest line (the log was removed) does the same; `before` at or under the oldest line is an
+    empty page with a note.
+  - Cost: O(page): a binary search on the seq at the start of the lines finds the cursor, then the lines around it are read in
+    pieces of 64 KB; never the whole file.
+- **`/log.txt?job=<id>`**: the output of the last attempt of that job that the hub ran itself (`~/.spokd/logs/hub/<id>-<att>.log`,
+  place.v). `id` is checked as `hub_id_ok` (at most 128 bytes), the file name is made by `place_log_name`: no path from the
+  request. 404 when the job is not in the list, or when the hub has no output of it (a job run on a spoke keeps its output on that
+  Mac). Same `limit`, `after`, `before`, `q` (`level` and `mac` are a 400); cursors are byte offsets in that output; a second
+  comment line names the job, the attempt and its state. While the job runs on the hub, its last line waits for its newline. A
+  cursor past the end (a new attempt began) answers from the start with a note. Lines are untrusted program text: control
+  characters removed (ASCII, C1, bidirectional), tabs made spaces, cut to 2000 characters, `<root>` and `~` as above.
+- The page header has a small "Log" link to `/log.txt`.

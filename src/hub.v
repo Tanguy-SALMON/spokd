@@ -191,6 +191,9 @@ mut:
 	hist       &WebHist = unsafe { nil } // its history ring, nil when web_port is 0 (web_state.v)
 	paused     map[string]bool // Macs paused from the web app: no new job (balance_macs, may_take_back); memory only
 	priority   []string        // the live order of balance_rank: cfg.priority at start, changed from the web app; memory only
+	ev         &EvLog = unsafe { nil } // the event log (events.v); nil in a hub record of the tests that was not started
+	job_logs   string            // the folder of the outputs of the jobs the hub ran itself (place.v place_log_name)
+	serve_seen map[string]string // the page service of each spoke at the last beat (ev_serve_look): starting or ready
 }
 
 // hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
@@ -215,6 +218,8 @@ pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
 		state:    state
 		started:  hub_now()
 		priority: cfg.priority.clone()
+		ev:       ev_open(os.join_path(state, 'logs'))!
+		job_logs: os.join_path(os.home_dir(), '.spokd', 'logs', jobs_hub_name)
 	}
 	h.load()!
 	mut ln := hub_listen('0.0.0.0:${cfg.hub_port}')!
@@ -232,17 +237,23 @@ pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
 		}
 		C.fcntl(h.pages_ln.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
 	}
-	if cfg.web_port > 0 {
-		h.web = web_open(cfg.web_port) or {
-			ln.close() or {}
-			own.close() or {}
-			if !isnil(h.pages_ln) {
-				h.pages_ln.close() or {}
-			}
-			return error('web port ${cfg.web_port}: ${err.msg()}')
-		}
-		h.hist = &WebHist{}
+	mut web_said := if cfg.web_port > 0 {
+		'web page on 127.0.0.1:${cfg.web_port}'
+	} else {
+		'no web page'
 	}
+	if cfg.web_port > 0 {
+		// a busy port is not fatal: the hub runs without its page (the jobs matter more than the page)
+		if w := web_open(cfg.web_port) {
+			h.web = w
+			h.hist = &WebHist{}
+		} else {
+			web_said = 'web page off: port ${cfg.web_port}: ${err.msg()}'
+			eprintln('hub: ${web_said}')
+			h.event('warn', jobs_hub_name, web_said)
+		}
+	}
+	h.event('info', jobs_hub_name, 'hub started, ${cfg.kinds.len} kinds, ${web_said}')
 	h.start_threads(mut ln, mut own)!
 	return h
 }
@@ -286,6 +297,7 @@ pub fn (mut h Hub) close() {
 		return
 	}
 	h.closing = true
+	h.event('info', jobs_hub_name, 'hub stopping')
 	mut links := h.links.values()
 	links << h.used
 	procs := h.progs.clone()
@@ -308,6 +320,7 @@ pub fn (mut h Hub) close() {
 	h.threads.wait() // the accept loops end first, so nothing is added to conns below
 	h.conns.wait()
 	h.save()
+	h.event_flush()
 }
 
 // is_closing tells whether close was called.
@@ -327,6 +340,7 @@ fn (mut h Hub) say(what string) {
 	h.mu.unlock()
 	if !again {
 		eprintln('hub: ${what}')
+		h.event('warn', jobs_hub_name, what)
 	}
 }
 
@@ -390,7 +404,9 @@ fn (mut h Hub) beat() {
 		h.serve_look()
 		h.copy_tick()
 		h.web_sample()
+		h.ev_serve_look()
 		h.save()
+		h.event_flush()
 	}
 }
 
@@ -405,6 +421,8 @@ fn (mut h Hub) note_run_end() {
 	active := h.jobs.all.any(jobs_active(it.state))
 	if h.was_active && !active {
 		h.runs_ended++
+		c := h.web_counts()
+		h.event('info', jobs_hub_name, 'run ended: ${c.done} done, ${c.failed} failed')
 	}
 	h.was_active = active
 }
@@ -436,8 +454,13 @@ pub fn (mut h Hub) run_kind_as(kind string, ids []string, first bool) !int {
 		h.busy = false
 		h.mu.unlock()
 	}
-	todo := h.prepare_run(kind, k, ids)!
-	return h.add_as(kind, todo, first)
+	todo := h.prepare_run(kind, k, ids) or {
+		h.event('warn', jobs_hub_name, 'run ${kind} refused: ${err.msg()}')
+		return err
+	}
+	added := h.add_as(kind, todo, first)!
+	h.event('info', jobs_hub_name, 'run ${kind}${if first { ' --first' } else { '' }}: ${added} jobs added (${todo.len} asked)')
+	return added
 }
 
 // prepare_run does the slow part of run_kind, without the mutex, and returns the ids to add.
@@ -512,6 +535,7 @@ fn (mut h Hub) add_as(kind string, ids []string, first bool) !int {
 	if active.len == 0 {
 		h.memo.since = hub_now()
 		h.bad.clear()
+		h.event('info', jobs_hub_name, 'a new run begins')
 	}
 	mut fresh := map[string]bool{}
 	for id in ids {
@@ -716,6 +740,9 @@ fn (mut h Hub) after_loop() {
 		h.dirty = true
 		if why != '' {
 			h.bad[a.id] = why
+			h.event('error', jobs_hub_name, 'after ${a.id} failed: ${why}')
+		} else {
+			h.event('info', jobs_hub_name, 'after ${a.id} done')
 		}
 		h.mu.unlock()
 	}
@@ -884,6 +911,7 @@ fn (mut h Hub) user(mut l Link) {
 				continue
 			}
 			'stop' {
+				h.event('info', jobs_hub_name, 'stop asked from the command line')
 				h.stop_work()
 			}
 			'code' {
@@ -958,6 +986,7 @@ fn (mut h Hub) live(mut l Link, hello PlaceHello, own bool) ! {
 	h.macs[hello.name] = m
 	h.mu.unlock()
 	eprintln('hub: ${m.name} connected, ${m.places} places')
+	h.event('info', m.name, 'connected, ${m.places} places, ${m.cores} cores')
 	h.lost(mut m, h.hear(mut l, mut m))
 }
 
@@ -1058,6 +1087,7 @@ fn (mut h Hub) lost(mut m HubMac, why string) {
 	h.mu.unlock()
 	if !quiet {
 		eprintln('hub: ${m.name} lost: ${why}')
+		h.event('warn', m.name, 'lost: ${why}')
 	}
 	h.pages.gone(m.name)
 	for mut l in links {
@@ -1281,6 +1311,7 @@ fn (mut h Hub) give(mut s HubPlace) {
 		}
 		s.mine[g.key] = g
 		h.dirty = true
+		h.event('info', s.mac, 'job ${job.id} given (attempt ${job.att})')
 		more := h.waits(true)
 		h.mu.unlock()
 		if more {
@@ -1683,6 +1714,7 @@ fn (mut h Hub) finish(mut s HubPlace, g &HubGive, ok bool, why string) {
 	if counted && !ok {
 		eprintln('hub: ${g.job.id} failed on ${g.mac}: ${why}')
 	}
+	h.ev_finish(g, ok, why, counted)
 	h.wake()
 }
 

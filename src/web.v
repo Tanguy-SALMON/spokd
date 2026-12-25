@@ -54,7 +54,8 @@ const web_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-sr
 const web_posts = ['/api/stop', '/api/run', '/api/retry', '/api/pause', '/api/priority']
 
 // The routes read with GET or HEAD.
-const web_gets = ['/', '/index.html', '/app.css', '/app.js', '/api/state']
+const web_gets = ['/', '/index.html', '/app.css', '/app.js', '/api/state', '/log.txt', '/status.txt',
+	'/llms.txt']
 
 // WebErr is a request refused before it is handled, with its HTTP status.
 struct WebErr {
@@ -71,22 +72,25 @@ fn (e WebErr) code() int {
 	return e.status
 }
 
-// WebReq is one request: the method, the path without its query, the headers by lower-case name (every value kept, to see a
+// WebReq is one request: the method, the path and its query apart, the headers by lower-case name (every value kept, to see a
 // header given twice) and the body.
 struct WebReq {
 	method  string
 	path    string
+	query   string // after the "?", '' when none (only the text endpoints read it: web_text.v)
 	headers map[string][]string
 mut:
 	body string
 }
 
-// WebResp is one answer. allow is the `Allow` header of a 405.
+// WebResp is one answer. allow is the `Allow` header of a 405; extra = more header lines, each ending in \r\n (the cursors of
+// /log.txt).
 struct WebResp {
 	status int
 	ctype  string
 	body   string
 	allow  string
+	extra  string
 }
 
 // WebAction is a slow action handed to the control thread: `run` (one kind) or `retry` (one entry per kind, in name order).
@@ -239,7 +243,7 @@ fn web_head_end(b []u8) int {
 }
 
 // web_parse_head parses the request line and the headers (the text before the blank line). Only HTTP/1.0 and 1.1; the path
-// must start with "/"; its query is dropped.
+// must start with "/"; its query is kept apart (the static files and /api/state ignore it).
 fn web_parse_head(text string) !WebReq {
 	if text.len > web_head_max {
 		return WebErr{
@@ -283,6 +287,7 @@ fn web_parse_head(text string) !WebReq {
 	return WebReq{
 		method:  parts[0]
 		path:    parts[1].all_before('?')
+		query:   if parts[1].contains('?') { parts[1].all_after('?') } else { '' }
 		headers: headers
 	}
 }
@@ -435,16 +440,25 @@ fn (mut h Hub) web_answer(req WebReq) WebResp {
 fn (mut h Hub) web_handle(req WebReq) WebResp {
 	match req.path {
 		'/', '/index.html' {
-			return WebResp{200, 'text/html; charset=utf-8', $embed_file('../web/app/index.html').to_string(), ''}
+			return WebResp{200, 'text/html; charset=utf-8', $embed_file('../web/app/index.html').to_string(), '', ''}
 		}
 		'/app.css' {
-			return WebResp{200, 'text/css; charset=utf-8', $embed_file('../web/app/app.css').to_string(), ''}
+			return WebResp{200, 'text/css; charset=utf-8', $embed_file('../web/app/app.css').to_string(), '', ''}
 		}
 		'/app.js' {
-			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/app.js').to_string(), ''}
+			return WebResp{200, 'text/javascript; charset=utf-8', $embed_file('../web/app/app.js').to_string(), '', ''}
 		}
 		'/api/state' {
 			return web_json(200, h.web_state_json())
+		}
+		'/log.txt' {
+			return h.web_log_txt(req.query)
+		}
+		'/status.txt' {
+			return h.web_status_txt(req.query)
+		}
+		'/llms.txt' {
+			return h.web_llms_txt(req.query)
 		}
 		else {}
 	}
@@ -507,6 +521,7 @@ fn web_error(status int, why string) WebResp {
 // web_stop is `spokd stop`: every program on every Mac stops, the jobs wait for the next run.
 fn (mut h Hub) web_stop(body map[string]json2.Any) WebResp {
 	web_fields(body, []) or { return web_error(400, err.msg()) }
+	h.event('info', jobs_hub_name, 'stop asked from the web page')
 	h.stop_work()
 	return web_ok('')
 }
@@ -648,6 +663,7 @@ fn (mut h Hub) web_queue(a WebAction) WebResp {
 		started: hub_now()
 	}
 	w.mu.unlock()
+	h.event('info', jobs_hub_name, 'web page: ${a.what} #${seq} queued (${a.kinds.join(', ')})')
 	return web_json(202, '{"ok":true,"seq":${seq}}')
 }
 
@@ -680,6 +696,11 @@ fn (mut h Hub) web_control() {
 		}
 		w.busy = false
 		w.mu.unlock()
+		h.event(if why == '' { 'info' } else { 'warn' }, jobs_hub_name, 'web page: ${a.what} #${a.seq} ${if why == '' {
+			'ok, ${added} jobs added'
+		} else {
+			'error: ${why}'
+		}}')
 	}
 }
 
@@ -704,6 +725,11 @@ fn (mut h Hub) web_pause(body map[string]json2.Any) WebResp {
 	} else {
 		h.paused.delete(mac)
 	}
+	h.event('info', mac, if paused {
+		'paused from the web page: no new job'
+	} else {
+		'resumed from the web page'
+	})
 	h.mu.unlock()
 	h.wake()
 	return web_ok('"paused":${paused}')
@@ -738,6 +764,11 @@ fn (mut h Hub) web_priority(body map[string]json2.Any) WebResp {
 		names << name
 	}
 	h.priority = names
+	h.event('info', jobs_hub_name, 'priority set from the web page: ${if names.len == 0 {
+		'(none: the spokes by name, then the hub)'
+	} else {
+		names.join(', ')
+	}}')
 	h.mu.unlock()
 	mut p := h.pages
 	p.mu.lock()
@@ -780,6 +811,7 @@ fn web_head_text(r WebResp) string {
 	if r.allow != '' {
 		b.write_string('Allow: ${r.allow}\r\n')
 	}
+	b.write_string(r.extra)
 	b.write_string('Connection: close\r\n\r\n')
 	return b.str()
 }
