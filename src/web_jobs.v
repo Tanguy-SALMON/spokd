@@ -30,7 +30,7 @@ fn (h &Hub) label_or_name(mac string) string {
 	return if label == '' { mac } else { label }
 }
 
-// web_jobs answers /api/jobs: the jobs of one state. done and failed: newest end first; running and held: oldest first;
+// web_jobs answers /api/jobs: the jobs of one state of the current run (as the counters of /api/state). done and failed: newest end first; running and held: oldest first;
 // waiting: hand-out order. `seconds` of a running job is the time since it started.
 fn (mut h Hub) web_jobs(query string) WebResp {
 	p := txt_params(query, ['state', 'limit', 'offset', 'q']) or { return web_error(400, err.msg()) }
@@ -47,7 +47,7 @@ fn (mut h Hub) web_jobs(query string) WebResp {
 	mut found := []Job{}
 	h.mu.lock()
 	for j in h.jobs.all {
-		if j.state.str() != state {
+		if j.state.str() != state || !h.web_in_run(j) {
 			continue
 		}
 		mac := if jobs_active(j.state) { j.mac } else { j.ran }

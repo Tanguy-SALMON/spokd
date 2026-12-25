@@ -45,8 +45,8 @@ body.down .mac-list { grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr))
 body.down .mac { order: var(--rank, 0); cursor: pointer; min-width: 0; align-content: start; }
 body.down .mac.sel { box-shadow: 0 0 0 2px var(--ink); }
 
-/* slot rings, 8 to a row as large as their column: dark, then grey at half, then violet at the usual time */
-body.down .slots { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; }
+/* slot rings, all places of a Mac on one row across the card: dark, then grey at half, then violet at the usual time */
+body.down .slots { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; }
 body.down .slot { border-radius: 50%; background: var(--page); }
 body.down .slot.on { background: conic-gradient(var(--sc-stops)); }
 body.down .slot.on::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(transparent calc(var(--p) * 1turn), var(--surface-2) 0); }

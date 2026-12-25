@@ -353,6 +353,7 @@ Same security rules as section 7 (GET/HEAD only). Embedded and served besides se
 
 - `GET /api/jobs?state=done|running|waiting|held|failed&limit=1..500&offset=&q=` (defaults: `done`, 100, 0) ->
   `{"total":n,"offset":n,"jobs":[{"id","kind","mac"|null,"label"|null,"seconds"|null,"finished"|null,"why"|null,"log":bool}]}`.
+  Only jobs of the current run, so `total` without `q` equals `run.<state>` of `/api/state`.
   `total` counts the matches before paging. `q`: substring, any case, of id, kind, Mac name, label or why. Order: done and failed
   newest end first, running and held oldest first, waiting in hand-out order. `seconds`: measured run time (done, failed), time so
   far (running), else null. `label` is the Mac's label, else its name. `log`: the hub has an output of the job (`/log.txt?job=`).

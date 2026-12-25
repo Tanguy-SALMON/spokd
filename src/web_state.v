@@ -168,6 +168,12 @@ mut:
 	hist_macs    [][]WebMacPt
 }
 
+// web_in_run: whether a job belongs to the current run (a live one always does). The counters and /api/jobs share it, so
+// the list of a state has as many jobs as its card says.
+fn (h &Hub) web_in_run(j Job) bool {
+	return jobs_active(j.state) || j.since >= h.memo.since
+}
+
 // web_counts counts the list. The mutex is held by the caller.
 fn (h &Hub) web_counts() WebCounts {
 	mut c := WebCounts{}
@@ -178,7 +184,7 @@ fn (h &Hub) web_counts() WebCounts {
 			.running { c.running++ }
 			else {}
 		}
-		if !jobs_active(j.state) && j.since < h.memo.since {
+		if !h.web_in_run(j) {
 			continue // an earlier run
 		}
 		if j.kind !in c.kinds {

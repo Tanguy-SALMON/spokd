@@ -76,6 +76,11 @@ fn test_web_sample_runs_every_5th_beat_only_when_on() {
 fn test_web_counts_are_those_of_view() {
 	mut h := ws_hub([
 		Job{
+			id:    'oldfail'
+			state: .failed
+			since: 1
+		},
+		Job{
 			id:    'old'
 			state: .done
 			since: 1
@@ -119,6 +124,19 @@ fn test_web_counts_are_those_of_view() {
 	assert c.done == v.done && c.failed == v.failed && c.left == v.left
 	assert c.kinds.join(', ') == v.kind
 	assert c.waiting == 1 && c.held == 1 && c.running == 1
+
+	// the list of each state has as many jobs as its counter, the older run left out
+	for state, n in {
+		'done':    c.done
+		'running': c.running
+		'waiting': c.waiting
+		'held':    c.held
+		'failed':  c.failed
+	} {
+		body := h.web_jobs('state=${state}').body
+		doc := json2.decode[json2.Any](body) or { panic(body) }
+		assert (doc.as_map()['total'] or { json2.null }).int() == n, state
+	}
 }
 
 fn test_web_queue_order_is_the_hand_out_order() {
