@@ -256,6 +256,10 @@ sends `serve` again with a new count of ended runs, and every spoke restarts its
 memory. All new fields are optional: an older spoke or hub ignores them (an older spoke still restarts its program, because the
 body of `serve` changed).
 
+One more optional entry, `web_port` (a whole number; absent or `0` = off): the hub serves a small web app on `127.0.0.1:<web_port>`
+to watch and steer the work (README.md "Web app", web/CONTRACT.md). It must differ from `hub_port`, `pages_port` and
+`candles_port`. An older `spokd` refuses the field, so add it only after the new build is installed.
+
 ## 6. The repository
 
 `/Users/admin/CompilePlayGround/Spokd`, with its own git, next to Tradecore. Backtestd links to it: `Backtestd/backend/spokd -> ../../Spokd`.

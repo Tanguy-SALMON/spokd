@@ -9,3 +9,7 @@
 !/v.mod
 !/src/*.v
 !/tools/*.sh
+!/web/*.md
+!/web/app/*.html
+!/web/app/*.css
+!/web/app/*.js

@@ -129,6 +129,23 @@ Remove a spoke: `sudo launchctl bootout system/com.spokd.spoke`, then `sudo rm /
 Remove the hub service: `launchctl bootout gui/$(id -u)/com.spokd.hub`, then `rm ~/Library/LaunchAgents/com.spokd.hub.plist`.
 A Mac has one of the two installs, never both.
 
+## Web app
+
+An optional page, served by the hub itself, to watch the work (queue, scheduler, Macs) and steer it: stop, run a kind, retry the
+failed jobs, pause a Mac, change the priority. The contract is [web/CONTRACT.md](web/CONTRACT.md); the page is `web/app/`
+(plain HTML, CSS and JS, embedded in the program); the server is `src/web.v` and `src/web_state.v`.
+
+- Turn it on with `"web_port": 8142` in `spokd.json` (absent or `0` = off), then `spokd install hub` again (or restart a hub run by
+  hand). Open `http://127.0.0.1:8142/`. It listens on 127.0.0.1 only; there is no login and no access from another Mac.
+- **Install the new build first.** An older `spokd` refuses a `spokd.json` that has `web_port` ("unknown field"), so a hub
+  restarted on an old build would not start.
+- The port must differ from `hub_port`, `pages_port` and `candles_port`.
+- Pause and priority are kept in memory only: a restart of the hub resumes every Mac and returns to the `priority` of `spokd.json`.
+  A paused Mac gets no new job; what it runs, and the jobs held behind them, go on. `spokd status` shows it as `held: paused`.
+- `run` and `retry` answer at once and run in the background (they build and list, as `spokd run`); the page shows their result.
+- Fixed threads (1 accept, 2 workers, 1 for `run` and `retry`), one request per connection, requests checked for `Host`,
+  `Content-Type`, `X-Spokd: 1`, `Origin` and `Sec-Fetch-Site`; no command, path or environment comes from the page.
+
 ## Architecture
 
 ```mermaid

@@ -37,6 +37,7 @@ pub:
 	candles_copy CandlesCopy // a copy of Candlesourcd on some spokes (copy.v); root empty = none
 	priority     []string    // who gets a waiting job first, by Mac name (balance.v); empty = the spokes, then the hub
 	cleanup      string      // run on a spoke after each job, in the background (cleanup.v); '' = none. Never on the hub
+	web_port     int         // the web app on 127.0.0.1 (web.v); 0 = off
 }
 
 // CandlesCopy: the optional top-level "candles_copy" (PLAN-CANDLES.md, T3). The hub runs `build` (in the root of the app) once a day
@@ -63,7 +64,7 @@ const config_default_pages_port = 18103 // on the hub: the relay of page request
 const config_default_pages_to = '127.0.0.1:8102' // on a spoke: its own Backtestd API
 
 const config_top_fields = ['hub_port', 'find_port', 'candles_port', 'candles_to', 'pages_port',
-	'pages_to', 'places', 'kinds', 'serve', 'candles_copy', 'priority', 'cleanup']! // the only fields of the file
+	'pages_to', 'places', 'kinds', 'serve', 'candles_copy', 'priority', 'cleanup', 'web_port']! // the only fields of the file
 const config_copy_fields = ['build', 'root', 'macs', 'port', 'settle_s', 'at', 'mode', 'max_body_mb']! // the only fields of "candles_copy"
 const config_copy_required = ['build', 'root', 'macs']! // they have no default
 const config_copy_default_port = 18124 // on a spoke: the Candlesourcd copy
@@ -119,6 +120,9 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 		priority = config_strings(pv, 'priority')!
 	}
 	candles_port := config_port(m, 'candles_port', config_default_candles_port)!
+	hub_port := config_port(m, 'hub_port', config_default_hub_port)!
+	pages_port := config_port(m, 'pages_port', config_default_pages_port)!
+	web_port := config_web_port(m, [hub_port, pages_port, candles_port])!
 	pages_to := config_str(m, 'pages_to', config_default_pages_to)!
 	mut cc := CandlesCopy{}
 	if cv := m['candles_copy'] {
@@ -127,11 +131,11 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 	}
 	return Config{
 		root:         root
-		hub_port:     config_port(m, 'hub_port', config_default_hub_port)!
+		hub_port:     hub_port
 		find_port:    config_port(m, 'find_port', config_default_find_port)!
 		candles_port: candles_port
 		candles_to:   config_str(m, 'candles_to', config_default_candles_to)!
-		pages_port:   config_port(m, 'pages_port', config_default_pages_port)!
+		pages_port:   pages_port
 		pages_to:     pages_to
 		places:       places
 		kinds:        kinds
@@ -139,6 +143,7 @@ fn config_parse(m map[string]json2.Any, root string) !Config {
 		candles_copy: cc
 		priority:     priority
 		cleanup:      config_str(m, 'cleanup', '')!
+		web_port:     web_port
 	}
 }
 
@@ -342,6 +347,23 @@ fn config_port(m map[string]json2.Any, key string, fallback int) !int {
 	n := config_int(v, key)!
 	if n < 1 || n > 65535 {
 		return error('"${key}" must be a port from 1 to 65535')
+	}
+	return n
+}
+
+// config_web_port: the optional "web_port" (web.v): absent or 0 = the web app is off; else a port from 1 to 65535 that is none
+// of `taken` (hub_port, pages_port, candles_port). Not config_port: that one refuses 0.
+fn config_web_port(m map[string]json2.Any, taken []int) !int {
+	v := m['web_port'] or { return 0 }
+	n := config_int(v, 'web_port')!
+	if n == 0 {
+		return 0
+	}
+	if n < 1 || n > 65535 {
+		return error('"web_port" must be 0 (off) or a port from 1 to 65535')
+	}
+	if n in taken {
+		return error('"web_port" ${n} is already used (hub_port, pages_port or candles_port)')
 	}
 	return n
 }

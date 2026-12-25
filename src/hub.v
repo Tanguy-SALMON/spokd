@@ -186,6 +186,11 @@ mut:
 	was_active bool             // jobs were waiting or running at the last beat (note_run_end)
 	runs_ended int              // runs that ended since the start: in `serve`, so each end restarts the program of the spokes once
 	copies     HubCopy          // the copy of Candlesourcd sent to some spokes (copy.v)
+	started    f64              // hub_now() when hub_start ran (web_state.v)
+	web        &Web     = unsafe { nil } // the web app, nil when web_port is 0 (web.v)
+	hist       &WebHist = unsafe { nil } // its history ring, nil when web_port is 0 (web_state.v)
+	paused     map[string]bool // Macs paused from the web app: no new job (balance_macs, may_take_back); memory only
+	priority   []string        // the live order of balance_rank: cfg.priority at start, changed from the web app; memory only
 }
 
 // hub_now is the time in seconds since 1970: unlike a monotonic clock it keeps its meaning in a saved list.
@@ -205,9 +210,11 @@ pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
 	os.mkdir_all(os.join_path(state, 'logs'))!
 	os.rmdir_all(os.join_path(state, 'tmp')) or {} // left by a crash; absent is the normal case
 	mut h := &Hub{
-		cfg:   cfg
-		key:   key
-		state: state
+		cfg:      cfg
+		key:      key
+		state:    state
+		started:  hub_now()
+		priority: cfg.priority.clone()
 	}
 	h.load()!
 	mut ln := hub_listen('0.0.0.0:${cfg.hub_port}')!
@@ -224,6 +231,17 @@ pub fn hub_start(cfg Config, key []u8, state string) !&Hub {
 			return error('pages port ${cfg.pages_port}: ${err.msg()}')
 		}
 		C.fcntl(h.pages_ln.sock.handle, C.F_SETFD, C.FD_CLOEXEC)
+	}
+	if cfg.web_port > 0 {
+		h.web = web_open(cfg.web_port) or {
+			ln.close() or {}
+			own.close() or {}
+			if !isnil(h.pages_ln) {
+				h.pages_ln.close() or {}
+			}
+			return error('web port ${cfg.web_port}: ${err.msg()}')
+		}
+		h.hist = &WebHist{}
 	}
 	h.start_threads(mut ln, mut own)!
 	return h
@@ -251,6 +269,7 @@ fn (mut h Hub) start_threads(mut ln net.TcpListener, mut own net.TcpListener) ! 
 	if h.cfg.find_port > 0 {
 		h.threads << spawn beacon_send(h.key, h.port, h.cfg.find_port, h.air_stop)
 	}
+	h.web_start_threads()
 }
 
 // own_places is how many jobs this Mac runs at once; one per core when the configuration does not say.
@@ -370,6 +389,7 @@ fn (mut h Hub) beat() {
 		h.note_run_end()
 		h.serve_look()
 		h.copy_tick()
+		h.web_sample()
 		h.save()
 	}
 }
@@ -1096,23 +1116,23 @@ fn (h &Hub) may_give(s &HubPlace) bool {
 	need := h.jobs.peak[job.id]
 	now := place_now()
 	if !s.busy() {
-		return (balance_choose(macs, need, h.cfg.priority, jobs_hub_name, now) or { return false }) == s.mac
+		return (balance_choose(macs, need, h.priority, jobs_hub_name, now) or { return false }) == s.mac
 	}
-	if _ := balance_choose(macs, need, h.cfg.priority, jobs_hub_name, now) {
+	if _ := balance_choose(macs, need, h.priority, jobs_hub_name, now) {
 		return false // a free place takes it
 	}
-	return (balance_ahead(macs, h.cfg.priority, jobs_hub_name) or { return false }) == s.mac
+	return (balance_ahead(macs, h.priority, jobs_hub_name) or { return false }) == s.mac
 }
 
 // balance_macs is every connected Mac as balance.v sees it, in a stable order (by name); only the hub for a hub-only
-// job. The mutex is held by the caller.
+// job. A Mac paused from the web app is left out: it gets no new job (web.v web_pause). The mutex is held by the caller.
 fn (h &Hub) balance_macs(hub_only bool) []BalanceMac {
 	mut names := h.macs.keys()
 	names.sort()
 	mut out := []BalanceMac{cap: names.len}
 	for name in names {
 		m := h.macs[name] or { continue }
-		if m.away != '' || (hub_only && name != jobs_hub_name) {
+		if m.away != '' || (hub_only && name != jobs_hub_name) || h.paused[name] {
 			continue
 		}
 		out << h.balance_mac(m)
@@ -1169,8 +1189,12 @@ fn hub_job_mb(jobs []PlaceJob, id string) int {
 }
 
 // mac_hold is why the Mac `name` may not take the job that waits for it now (balance_hold), '' when it may or when nothing
-// waits; 'no free place' is left out (the usual state of a busy Mac). For `spokd status`. The mutex is held by the caller.
+// waits; 'no free place' is left out (the usual state of a busy Mac); 'paused' when paused from the web app. For `spokd
+// status`. The mutex is held by the caller.
 fn (h &Hub) mac_hold(name string) string {
+	if h.paused[name] {
+		return 'paused'
+	}
 	job := h.jobs.peek(name == jobs_hub_name) or { return '' }
 	m := h.macs[name] or { return '' }
 	if m.away != '' || (job.hub_only && name != jobs_hub_name) {
@@ -1416,8 +1440,11 @@ fn (mut h Hub) look_release() {
 
 // may_take_back tells whether the free place t may take back the held job g: a Mac that may not take a job (balance.v:
 // heat, pressure, a load above its cores, memory, the 5 s rule) does not take one back either, since that starts one more
-// job at once on it. The mutex is held by the caller.
+// job at once on it; nor does a Mac paused from the web app. The mutex is held by the caller.
 fn (h &Hub) may_take_back(t &HubPlace, g &HubGive) bool {
+	if h.paused[t.mac] {
+		return false
+	}
 	tm := h.macs[t.mac] or { return true }
 	return balance_hold(h.balance_mac(tm), h.jobs.peak[g.job.id], place_now()) == ''
 }
